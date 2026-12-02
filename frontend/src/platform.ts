@@ -36,3 +36,11 @@ export function clearLegacySyncStorage() {
     }
   }
 }
+
+export function clearLegacyLinkCleaningSetting() {
+  try {
+    localStorage.removeItem('openlist-clipboard.clean-before-upload.v1');
+  } catch {
+    // Storage may be disabled by site settings.
+  }
+}

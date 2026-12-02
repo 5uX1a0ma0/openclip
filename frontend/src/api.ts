@@ -6,6 +6,8 @@ const textDecoder = new TextDecoder();
 
 export const remoteClipboardUnavailableMessage = '远端剪贴板不存在或密钥已失效，请重新打开、切换或忘记本机记录后重新加入。';
 
+export type TransferProgress = { loaded: number; total?: number };
+
 export class ApiError extends Error {
   readonly status: number;
   readonly detail: string;
@@ -70,20 +72,79 @@ export async function saveIndex(auth: GroupAuth, baseHash: string, blob: string,
   return signedJSON(auth, `/api/v1/groups/${encodeURIComponent(auth.id)}/index`, 'PUT', { baseHash, blob, clientId });
 }
 
-export async function uploadBlob(auth: GroupAuth, blob: Uint8Array): Promise<BlobResponse> {
-  return signedFetch(auth, `/api/v1/groups/${encodeURIComponent(auth.id)}/blobs`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/octet-stream' },
-    body: bytesToArrayBuffer(blob),
-    bodyBytes: blob
-  }).then((response) => response.json() as Promise<BlobResponse>);
+export async function uploadBlob(
+  auth: GroupAuth,
+  blob: Uint8Array,
+  onProgress?: (progress: TransferProgress) => void
+): Promise<BlobResponse> {
+  const path = `/api/v1/groups/${encodeURIComponent(auth.id)}/blobs`;
+  const headers = await signedHeaders(auth, 'POST', path, blob);
+  headers.set('Content-Type', 'application/octet-stream');
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open('POST', path);
+    request.withCredentials = true;
+    headers.forEach((value, key) => request.setRequestHeader(key, value));
+    request.upload.onprogress = (event) => onProgress?.({
+      loaded: event.loaded,
+      ...(event.lengthComputable ? { total: event.total } : {})
+    });
+    request.onerror = () => reject(new Error('网络请求失败'));
+    request.onabort = () => reject(new Error('上传已取消'));
+    request.onload = () => {
+      if (request.status < 200 || request.status >= 300) {
+        reject(apiErrorFromPayload(request.status, request.statusText, request.responseText));
+        return;
+      }
+      try {
+        resolve(JSON.parse(request.responseText) as BlobResponse);
+      } catch {
+        reject(new Error('服务器返回了无效的上传结果'));
+      }
+    };
+    request.send(bytesToArrayBuffer(blob));
+  });
 }
 
-export async function downloadBlob(auth: GroupAuth, clipId: string): Promise<Uint8Array> {
+export async function downloadBlob(
+  auth: GroupAuth,
+  clipId: string,
+  onProgress?: (progress: TransferProgress) => void
+): Promise<Uint8Array> {
   const response = await signedFetch(auth, `/api/v1/groups/${encodeURIComponent(auth.id)}/blobs/${encodeURIComponent(clipId)}`, {
     method: 'GET'
   });
-  return new Uint8Array(await response.arrayBuffer());
+  if (!response.body) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const contentLength = response.headers.get('Content-Length');
+    const declaredLength = contentLength === null ? undefined : Number(contentLength);
+    onProgress?.({ loaded: bytes.byteLength, ...(declaredLength !== undefined && Number.isFinite(declaredLength) ? { total: declaredLength } : {}) });
+    return bytes;
+  }
+  const contentLength = response.headers.get('Content-Length');
+  const declaredLength = contentLength === null ? undefined : Number(contentLength);
+  const total = declaredLength !== undefined && Number.isFinite(declaredLength) && declaredLength >= 0 ? declaredLength : undefined;
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      loaded += value.byteLength;
+      onProgress?.({ loaded, ...(total === undefined ? {} : { total }) });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
 }
 
 export async function deleteBlob(auth: GroupAuth, clipId: string): Promise<void> {
@@ -324,7 +385,19 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 async function apiErrorFromResponse(response: Response): Promise<ApiError> {
   const detail = await responseText(response);
-  return new ApiError(response.status, detail || response.statusText || `HTTP ${response.status}`, detail);
+  return apiErrorFromPayload(response.status, response.statusText, detail);
+}
+
+function apiErrorFromPayload(status: number, statusText: string, payload: string): ApiError {
+  let detail = payload;
+  try {
+    const data = JSON.parse(payload);
+    if (typeof data?.error === 'string') detail = data.error;
+    else if (typeof data?.message === 'string') detail = data.message;
+  } catch {
+    // Keep plain text error responses as their own detail.
+  }
+  return new ApiError(status, detail || statusText || `HTTP ${status}`, detail);
 }
 
 async function responseText(response: Response): Promise<string> {

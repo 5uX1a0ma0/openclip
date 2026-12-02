@@ -4,6 +4,7 @@ import {
   Clipboard as ClipboardIcon,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   FileIcon,
@@ -59,7 +60,7 @@ import {
   writeBinaryClipToClipboard,
   writeTextClipToClipboard
 } from './clipboard';
-import { clearAppBadge, setAppBadge, clearLegacySyncStorage } from './platform';
+import { clearAppBadge, setAppBadge, clearLegacyLinkCleaningSetting, clearLegacySyncStorage } from './platform';
 import { runOrderedChunkPipeline } from './chunk_pipeline';
 import {
   base64UrlToBytes,
@@ -88,7 +89,6 @@ import {
 } from './groups';
 import { decodeQRCodeFromCanvas, qrCodeDataURL } from './qr';
 import { closeSha256Worker, sha256BlobFast } from './sha256_worker_client';
-import { cleanTrackingLinks } from './tracking_links';
 import type { ActiveGroup, ClipChunk, ClipEntry, ClipIndex, IndexEvent, RuntimeConfig, SavedGroup } from './types';
 
 const textEncoder = new TextEncoder();
@@ -102,7 +102,6 @@ const defaultChunkPlainBytes = 4 * 1024 * 1024;
 const chunkedEncryption = 'aes-gcm-chunked-v1';
 const cryptoUnavailable = webCryptoUnavailableReason();
 const notificationEnabledStorageKey = 'openlist-clipboard.notify.enabled.v1';
-const cleanBeforeUploadStorageKey = 'openlist-clipboard.clean-before-upload.v1';
 const clientIdStorageKey = 'openlist-clipboard.client-id.v1';
 const scannerMaxEdge = 640;
 const scannerScanIntervalMs = 120;
@@ -149,6 +148,7 @@ type ExpandedTextState = {
   text?: string;
   error?: string;
 };
+type TransferState = { loaded: number; total?: number; speed: number };
 const clientId = loadClientId();
 
 export default function App() {
@@ -160,9 +160,9 @@ export default function App() {
   const [index, setIndex] = createSignal<ClipIndex>(emptyIndex());
   const [baseHash, setBaseHash] = createSignal('');
   const [textDraft, setTextDraft] = createSignal('');
-  const [cleanBeforeUpload, setCleanBeforeUpload] = createSignal(loadCleanBeforeUpload());
   const [busy, setBusy] = createSignal(false);
   const [operationLabel, setOperationLabel] = createSignal('');
+  const [transfer, setTransfer] = createSignal<TransferState | null>(null);
   const [persistentNotice, setPersistentNotice] = createSignal<PersistentNotice | null>(null);
   const [toasts, setToasts] = createSignal<ToastMessage[]>([]);
   const [runtimeConfig, setRuntimeConfig] = createSignal<RuntimeConfig>({
@@ -206,6 +206,24 @@ export default function App() {
   let toastID = 0;
   const toastTimers = new Map<number, number>();
   const plainCache = new Map<string, Uint8Array>();
+  let transferSamples: Array<{ time: number; loaded: number }> = [];
+
+  function updateTransfer(loaded: number, total?: number) {
+    const now = performance.now();
+    transferSamples.push({ time: now, loaded });
+    transferSamples = transferSamples.filter((sample) => now - sample.time <= 3000).slice(-8);
+    const first = transferSamples[0];
+    const last = transferSamples[transferSamples.length - 1];
+    const speed = first && last && last.time > first.time
+      ? Math.max(0, (last.loaded - first.loaded) * 1000 / (last.time - first.time))
+      : 0;
+    setTransfer({ loaded, ...(total === undefined ? {} : { total }), speed });
+  }
+
+  function startTransfer(total?: number) {
+    transferSamples = [];
+    updateTransfer(0, total);
+  }
 
   const unlocked = createMemo(() => activeGroup() !== null);
   const activeClips = createMemo(() =>
@@ -275,6 +293,7 @@ export default function App() {
     void loadRuntimeConfig();
     void registerServiceWorker();
     clearLegacySyncStorage();
+    clearLegacyLinkCleaningSetting();
     void clearAppBadge();
     window.addEventListener('paste', handlePaste);
     window.addEventListener('dragover', preventDefault);
@@ -970,35 +989,7 @@ export default function App() {
   }
 
   async function addPlainBytes(input: PlainClipInput): Promise<SaveOutcome> {
-    if (cleanBeforeUpload() && input.kind === 'text') {
-      const original = textDecoder.decode(await readPlainInput(input));
-      const cleaned = cleanTrackingLinks(original).text;
-      if (cleaned !== original) {
-        const bytes = textEncoder.encode(cleaned);
-        input = { ...input, source: { bytes }, size: bytes.byteLength, preview: textPreview(cleaned), contentHash: undefined };
-      }
-    }
     return saveOrPromoteClip(input);
-  }
-
-  function toggleCleanBeforeUpload() {
-    const enabled = !cleanBeforeUpload();
-    setCleanBeforeUpload(enabled);
-    try { localStorage.setItem(cleanBeforeUploadStorageKey, enabled ? 'true' : 'false'); } catch { /* Session state still works. */ }
-  }
-
-  async function copyCleanText(loadText: () => Promise<string>) {
-    await run(async () => {
-      const nav = requireClipboardAccess();
-      let result = cleanTrackingLinks('');
-      await writeTextClipToClipboard(nav, async () => {
-        result = cleanTrackingLinks(await loadText());
-        return result.text;
-      });
-      return result.removedParams
-        ? `已净化复制：清理 ${result.changedLinks} 个链接、${result.removedParams} 个参数`
-        : '未发现跟踪参数，已复制原文';
-    }, '已复制', '复制中');
   }
 
   function normalizedChunkSize() {
@@ -1014,7 +1005,10 @@ export default function App() {
     if (input.size <= chunkSize) {
       const plain = await readPlainInput(input);
       const encrypted = await encryptBytes(group.vaultCryptoKey, plain);
-      const uploaded = await guardRemoteOperation(group, () => uploadBlob(group, encrypted));
+      startTransfer(encrypted.byteLength);
+      setOperationLabel('上传中');
+      const uploaded = await guardRemoteOperation(group, () => uploadBlob(group, encrypted, (progress) => updateTransfer(progress.loaded, progress.total ?? encrypted.byteLength)));
+      updateTransfer(encrypted.byteLength, encrypted.byteLength);
       rememberPlainBytes(group.id, uploaded.clipId, plain);
       return {
         id: uploaded.clipId,
@@ -1038,6 +1032,8 @@ export default function App() {
       chunkCount
     });
     const uploadedBlobIds: string[] = [];
+    const chunkProgress = new Map<number, number>();
+    const transferTotal = input.size + chunkCount * 32;
     let chunks: ClipChunk[];
     try {
       chunks = await runOrderedChunkPipeline(
@@ -1045,7 +1041,16 @@ export default function App() {
         chunkCryptoConcurrency(),
         async (index) => prepareEncryptedChunk(group, input, cacheKey, chunkSetId, chunkSize, index),
         async (cachedChunk) => {
-          const uploaded = await guardRemoteOperation(group, () => uploadBlob(group, cachedChunk.encrypted));
+          if (!transfer()) {
+            startTransfer(transferTotal);
+            setOperationLabel('上传中');
+          }
+          const uploaded = await guardRemoteOperation(group, () => uploadBlob(group, cachedChunk.encrypted, (progress) => {
+            chunkProgress.set(cachedChunk.index, progress.loaded);
+            updateTransfer([...chunkProgress.values()].reduce((sum, value) => sum + value, 0), transferTotal);
+          }));
+          chunkProgress.set(cachedChunk.index, cachedChunk.encrypted.byteLength);
+          updateTransfer([...chunkProgress.values()].reduce((sum, value) => sum + value, 0), transferTotal);
           uploadedBlobIds.push(uploaded.clipId);
           return {
             blobId: uploaded.clipId,
@@ -1112,11 +1117,15 @@ export default function App() {
   }
 
   async function saveOrPromoteClip(input: PlainClipInput): Promise<SaveOutcome> {
+    setTransfer(null);
+    transferSamples = [];
     const group = requireGroup();
     if (input.size > maxClientPlainBytes) {
       throw new Error(`单条内容不能超过 ${formatSize(maxClientPlainBytes)}，请拆成更小的内容后再保存。`);
     }
+    if (!input.contentHash && input.size >= 1024 * 1024) setOperationLabel('准备文件并校验摘要');
     const contentHash = input.contentHash || (await sha256Input(input));
+    if (input.size >= 1024 * 1024) setOperationLabel('准备上传文件');
     const duplicate = await findDuplicateClip(input, contentHash);
     if (duplicate) {
       return promoteDuplicateClip(duplicate, contentHash, group);
@@ -1471,8 +1480,9 @@ export default function App() {
 
   async function downloadClip(clip: ClipEntry) {
     await run(async () => {
-      downloadPlain(clip, await plainBytes(clip));
-    }, '已下载');
+      setOperationLabel('下载中');
+      downloadPlain(clip, await plainBytes(clip, true));
+    }, '已下载', '准备下载');
   }
 
   async function previewClip(clip: ClipEntry) {
@@ -1543,7 +1553,7 @@ export default function App() {
     });
   }
 
-  async function plainBytes(clip: ClipEntry): Promise<Uint8Array> {
+  async function plainBytes(clip: ClipEntry, showTransfer = false): Promise<Uint8Array> {
     const group = requireGroup();
     const cached = recallPlainBytes(group.id, clip);
     if (cached) {
@@ -1551,14 +1561,27 @@ export default function App() {
     }
     let plain: Uint8Array;
     if (isChunkedClip(clip)) {
+      const chunkProgress = new Map<number, number>();
+      const declaredTotal = clip.chunks.reduce((sum, chunk) => sum + chunk.encryptedSize, 0);
+      const encryptedTotal = declaredTotal > 0 ? declaredTotal : undefined;
+      if (showTransfer) startTransfer(encryptedTotal);
       const chunks = await mapConcurrent(clip.chunks, chunkCryptoConcurrency(), async (chunk, index) => {
-        const envelope = await guardRemoteOperation(group, () => downloadBlob(group, chunk.blobId));
+        const envelope = await guardRemoteOperation(group, () => downloadBlob(group, chunk.blobId, showTransfer ? (progress) => {
+          chunkProgress.set(index, progress.loaded);
+          updateTransfer([...chunkProgress.values()].reduce((sum, value) => sum + value, 0), encryptedTotal);
+        } : undefined));
         return decryptChunkBytesFast(group.vaultCryptoKey, envelope, chunkAAD(clip.chunkSetId, index, chunk.size), { transfer: true });
       });
       const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
       plain = concatBytes(chunks, total);
     } else {
-      plain = await decryptBytes(group.vaultCryptoKey, await guardRemoteOperation(group, () => downloadBlob(group, clip.blobId)));
+      const encryptedTotal = clip.encryptedSize > 0 ? clip.encryptedSize : undefined;
+      if (showTransfer) startTransfer(encryptedTotal);
+      plain = await decryptBytes(group.vaultCryptoKey, await guardRemoteOperation(group, () => downloadBlob(
+        group,
+        clip.blobId,
+        showTransfer ? (progress) => updateTransfer(progress.loaded, progress.total ?? encryptedTotal) : undefined
+      )));
     }
     rememberPlainBytes(group.id, clip.id, plain);
     return plain;
@@ -1736,6 +1759,7 @@ export default function App() {
     } finally {
       setBusy(false);
       setOperationLabel('');
+      setTransfer(null);
     }
   }
 
@@ -1843,7 +1867,18 @@ export default function App() {
           </div>
         </Show>
         <Show when={busy()}>
-          <span class="busy-indicator" role="status"><Loader2 aria-hidden="true" class="spin" size={18} />{operationLabel() || '处理中'}</span>
+          <div class="busy-indicator" role="status">
+            <span><Loader2 aria-hidden="true" class="spin" size={18} />{operationLabel() || '处理中'}</span>
+            <Show when={transfer()}>{(progress) => (
+              <div class="transfer-status">
+                <Show when={progress().total !== undefined}>
+                  <progress max={progress().total} value={Math.min(progress().loaded, progress().total!)} aria-label="传输进度" />
+                </Show>
+                <span>{formatSize(progress().loaded)}{progress().total === undefined ? '' : ` / ${formatSize(progress().total ?? 0)} (${Math.floor(progress().loaded * 100 / (progress().total || 1))}%)`}</span>
+                <span>{formatSize(progress().speed)}/秒</span>
+              </div>
+            )}</Show>
+          </div>
         </Show>
         <Show when={persistentNotice()}>
           <div class={`status-strip ${persistentNotice()!.kind}`} role="status">{persistentNotice()!.message}</div>
@@ -1951,17 +1986,6 @@ export default function App() {
             placeholder="粘贴文本"
             rows={4}
           />
-          <div class="composer-tools" role="group" aria-label="链接清理">
-            <button class="text-tool" type="button" title="净化复制" disabled={busy() || !textDraft()}
-              onClick={() => void copyCleanText(async () => textDraft())}>
-              <Copy aria-hidden="true" size={16} />净化复制
-            </button>
-            <button class={`clean-toggle ${cleanBeforeUpload() ? 'enabled' : ''}`} type="button" role="switch"
-              aria-checked={cleanBeforeUpload()} title="上传前清理链接" onClick={toggleCleanBeforeUpload}>
-              <span>上传前清理链接</span>
-              <Show when={cleanBeforeUpload()} fallback={<ToggleLeft aria-hidden="true" size={23} />}><ToggleRight aria-hidden="true" size={23} /></Show>
-            </button>
-          </div>
           <div class="composer-actions">
             <label class={`file-button secondary-button ${busy() ? 'disabled' : ''}`} title="上传文件">
               <Upload aria-hidden="true" size={17} />上传文件
@@ -2023,6 +2047,11 @@ export default function App() {
                       <Show when={textPreviewState()[clip.id]?.text}>
                         <pre class="text-expanded">{textPreviewState()[clip.id]?.text}</pre>
                       </Show>
+                      <Show when={isCompleteTextPreview(clip) && singleHttpUrl(clip.preview)}>
+                        <a class="icon-button open-link" href={singleHttpUrl(clip.preview)!} target="_blank" rel="noopener noreferrer">
+                          <ExternalLink aria-hidden="true" size={17} />打开
+                        </a>
+                      </Show>
                     </Show>
                     <Show when={clip.kind === 'image' && previewUrls()[clip.id]}>
                       <button class="preview-button" type="button" title="查看大图" disabled={busy()} onClick={() => void openPreviewModal(clip)}>
@@ -2034,12 +2063,6 @@ export default function App() {
                     <button class="icon-button" title="复制" disabled={busy()} onClick={() => void copyClip(clip)}>
                       <Copy aria-hidden="true" size={17} />复制
                     </button>
-                    <Show when={clip.kind === 'text'}>
-                      <button class="icon-button" title="净化复制" disabled={busy()}
-                        onClick={() => void copyCleanText(async () => textDecoder.decode(await plainBytes(clip)))}>
-                        <Copy aria-hidden="true" size={17} />净化复制
-                      </button>
-                    </Show>
                     <Show when={clip.kind === 'image'}>
                       <Show
                         when={previewUrls()[clip.id]}
@@ -2281,10 +2304,6 @@ function loadClientId() {
   }
 }
 
-function loadCleanBeforeUpload() {
-  try { return localStorage.getItem(cleanBeforeUploadStorageKey) === 'true'; } catch { return false; }
-}
-
 function saveOutcomeMessage(outcome: SaveOutcome, createdMessage: string) {
   if (outcome.mode === 'unchanged') {
     return '内容已是最新';
@@ -2496,6 +2515,17 @@ function formatSize(size: number) {
   if (size < 1024) return `${size} B`;
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
   return `${(size / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function singleHttpUrl(text: string): string | null {
+  const value = text.trim();
+  if (!/^https?:\/\/\S+$/i.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 function formatTime(time: number) {

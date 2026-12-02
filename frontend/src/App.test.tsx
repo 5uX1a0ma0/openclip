@@ -17,7 +17,7 @@ const fixture = vi.hoisted(() => ({
 vi.mock('lucide-solid', () => {
   const Icon = () => null;
   return {
-    Bell: Icon, Camera: Icon, Clipboard: Icon, Copy: Icon, Download: Icon, Eye: Icon,
+    Bell: Icon, Camera: Icon, Clipboard: Icon, Copy: Icon, Download: Icon, ExternalLink: Icon, Eye: Icon,
     EyeOff: Icon, FileIcon: Icon, FileText: Icon, ImageIcon: Icon, Loader2: Icon,
     Maximize2: Icon, Pin: Icon, PinOff: Icon, Plus: Icon, QrCode: Icon, RefreshCw: Icon,
     Send: Icon, ToggleLeft: Icon, ToggleRight: Icon, Trash2: Icon, Upload: Icon, X: Icon
@@ -106,9 +106,10 @@ describe('saved clipboard navigation', () => {
 });
 
 describe('manual clipboard and live updates', () => {
-  it('cleans old settings and never reads or writes the system clipboard on lifecycle or SSE events', async () => {
+  it('clears removed settings and never reads or writes the system clipboard on lifecycle or SSE events', async () => {
     localStorage.setItem('openlist-clipboard.sync.enabled.v1', '{"group-a":true}');
     localStorage.setItem('openlist-clipboard.sync.state.v1', '{}');
+    localStorage.setItem('openlist-clipboard.clean-before-upload.v1', 'true');
     await mount();
     window.dispatchEvent(new Event('focus'));
     document.dispatchEvent(new Event('visibilitychange'));
@@ -119,11 +120,11 @@ describe('manual clipboard and live updates', () => {
     for (const method of Object.values(clipboard)) expect(method).not.toHaveBeenCalled();
     expect(localStorage.getItem('openlist-clipboard.sync.enabled.v1')).toBeNull();
     expect(localStorage.getItem('openlist-clipboard.sync.state.v1')).toBeNull();
+    expect(localStorage.getItem('openlist-clipboard.clean-before-upload.v1')).toBeNull();
     expect(button('刷新')).toBeNull();
     const switches = document.querySelectorAll('[role="switch"]');
-    expect(switches).toHaveLength(2);
+    expect(switches).toHaveLength(1);
     expect(switches[0].closest('header')).not.toBeNull();
-    expect(switches[1].getAttribute('aria-checked')).toBe('false');
     expect([...document.querySelectorAll('.composer-actions > *')].map((el) => el.textContent?.trim())).toEqual(['上传文件', '直接粘贴剪贴板', '发送']);
   });
 
@@ -148,126 +149,40 @@ describe('manual clipboard and live updates', () => {
   });
 });
 
-describe('tracking link controls', () => {
-  const source = '看看 https://example.com/?id=2&utm_source=feed#p';
-  const cleaned = '看看 https://example.com/?id=2#p';
+describe('text links', () => {
   const draft = () => document.querySelector<HTMLTextAreaElement>('#composer-text')!;
-  const toggle = () => document.querySelector<HTMLButtonElement>('.clean-toggle')!;
   const setDraft = (value: string) => {
     draft().value = value;
     draft().dispatchEvent(new Event('input', { bubbles: true }));
   };
   const lastUploaded = () => new TextDecoder().decode(vi.mocked(encryptBytes).mock.lastCall?.[1]);
 
-  it('defaults off, persists by browser, and cleans manual send before preview, size and hash', async () => {
+  it('uploads text exactly as entered and removes link cleaning controls and settings', async () => {
     await mount();
-    expect(toggle().getAttribute('aria-checked')).toBe('false');
-    toggle().click();
-    expect(localStorage.getItem('openlist-clipboard.clean-before-upload.v1')).toBe('true');
+    const source = '看看 https://example.com/?id=2&utm_source=feed#p';
     setDraft(source);
     button('发送').click();
     await vi.waitFor(() => expect(uploadBlob).toHaveBeenCalledOnce());
-    expect(lastUploaded()).toBe(cleaned);
-    expect(vi.mocked(encryptIndex).mock.lastCall?.[1].clips[0].preview).toBe(cleaned);
-    expect(vi.mocked(encryptIndex).mock.lastCall?.[1].clips[0].size).toBe(new TextEncoder().encode(cleaned).byteLength);
-    const expectedHash = bytesToBase64Url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(cleaned))));
-    expect(vi.mocked(encryptIndex).mock.lastCall?.[1].clips[0].contentHash).toBe(expectedHash);
-    setDraft(source.replace('feed', 'other'));
-    button('发送').click();
-    await vi.waitFor(() => expect(draft().value).toBe(''));
-    expect(uploadBlob).toHaveBeenCalledOnce();
-    dispose();
-    await mount();
-    expect(toggle().getAttribute('aria-checked')).toBe('true');
-  });
-
-  it('cleans direct clipboard read and page paste, while files stay unchanged', async () => {
-    clipboard.read.mockRejectedValue(new Error('read unavailable'));
-    clipboard.readText.mockResolvedValue(source);
-    await mount();
-    toggle().click();
-    button('直接粘贴剪贴板').click();
-    await vi.waitFor(() => expect(uploadBlob).toHaveBeenCalledOnce());
-    expect(lastUploaded()).toBe(cleaned);
-    const paste = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent;
-    Object.defineProperty(paste, 'clipboardData', { value: { files: [], items: [], types: [], getData: () => `${source}&page=3` } });
-    window.dispatchEvent(paste);
-    await vi.waitFor(() => expect(uploadBlob).toHaveBeenCalledTimes(2));
-    expect(lastUploaded()).toBe(`${cleaned}&page=3`);
-    const file = new File(['https://x.test/?utm_source=x'], 'note.txt', { type: 'text/plain' });
-    const input = document.querySelector<HTMLInputElement>('.file-input')!;
-    Object.defineProperty(input, 'files', { value: [file], configurable: true });
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-    await vi.waitFor(() => expect(uploadBlob).toHaveBeenCalledTimes(3));
-    expect(lastUploaded()).toBe('https://x.test/?utm_source=x');
-  });
-
-  it('copies cleaned text locally and keeps the draft when clipboard access fails', async () => {
-    vi.stubGlobal('ClipboardItem', undefined);
-    await mount();
-    setDraft(source);
-    const cleanButton = document.querySelector<HTMLButtonElement>('.composer-tools .text-tool')!;
-    cleanButton.click();
-    await vi.waitFor(() => expect(clipboard.writeText).toHaveBeenCalledWith(cleaned));
-    expect(draft().value).toBe(source);
-    expect(uploadBlob).not.toHaveBeenCalled();
-    clipboard.writeText.mockRejectedValueOnce(new Error('denied'));
-    cleanButton.click();
-    await vi.waitFor(() => expect(document.querySelector('.toast.error')?.textContent).toContain('请允许剪贴板写入后重试'));
-    expect(draft().value).toBe(source);
-  });
-
-  it('reports unchanged clean copies and denied clipboard reads without uploading or clearing the draft', async () => {
-    vi.stubGlobal('ClipboardItem', undefined);
-    await mount();
-    setDraft('https://x.test/?id=3#part');
-    document.querySelector<HTMLButtonElement>('.text-tool')!.click();
-    await vi.waitFor(() => expect(document.querySelector('.toast-stack')?.textContent).toContain('未发现跟踪参数，已复制原文'));
-    clipboard.read.mockRejectedValue(new Error('clipboard denied'));
-    clipboard.readText.mockRejectedValue(new Error('clipboard denied'));
-    button('直接粘贴剪贴板').click();
-    await vi.waitFor(() => expect(document.querySelector('.toast.error')?.textContent).toContain('clipboard denied'));
-    expect(uploadBlob).not.toHaveBeenCalled();
-    expect(draft().value).toBe('https://x.test/?id=3#part');
-  });
-
-  it('keeps the switch usable when browser storage is unavailable', async () => {
-    await mount();
-    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('blocked'); });
-    toggle().click();
-    expect(toggle().getAttribute('aria-checked')).toBe('true');
-  });
-
-  it('leaves text unchanged with the default setting and leaves native images unchanged when enabled', async () => {
-    await mount();
-    setDraft(source);
-    button('发送').click();
-    await vi.waitFor(() => expect(draft().value).toBe(''));
     expect(lastUploaded()).toBe(source);
-    toggle().click();
-    clipboard.read.mockResolvedValue([{ types: ['image/png'], getType: async () => new Blob([`${source} image`], { type: 'image/png' }) }]);
-    button('直接粘贴剪贴板').click();
-    await vi.waitFor(() => expect(uploadBlob).toHaveBeenCalledTimes(2));
-    expect(lastUploaded()).toBe(`${source} image`);
-    expect(vi.mocked(encryptIndex).mock.lastCall?.[1].clips[0].kind).toBe('image');
+    expect(document.body.textContent).not.toContain('净化复制');
+    expect(document.body.textContent).not.toContain('上传前清理链接');
+    expect(localStorage.getItem('openlist-clipboard.clean-before-upload.v1')).toBeNull();
   });
 
-  it('downloads full history for clean copy, preserves the record and ordinary copy, and never uploads', async () => {
-    vi.stubGlobal('ClipboardItem', undefined);
-    const full = `${'内容'.repeat(90)} https://x.test/?id=2&utm_source=x`;
-    const clip: ClipEntry = { id: 'history', blobId: 'history', kind: 'text', name: '文本', mime: 'text/plain', preview: full.slice(0, 160), size: new TextEncoder().encode(full).length, encryptedSize: 500, createdAt: 1, updatedAt: 1, expiresAt: null, pinned: true };
-    vi.mocked(decryptIndex).mockResolvedValueOnce({ version: 1, clips: [clip], deleted: [], updatedAt: 1 });
-    vi.mocked(downloadBlob).mockResolvedValue(new TextEncoder().encode(full));
+  it('shows Open only for one complete HTTP or HTTPS URL', async () => {
+    const values = ['  https://example.com/path?q=1  ', 'hello https://example.com', 'https://a.test https://b.test', 'ftp://example.com'];
+    const clips: ClipEntry[] = values.map((value, index) => ({
+      id: `text-${index}`, blobId: `text-${index}`, kind: 'text', name: '文本', mime: 'text/plain',
+      preview: value, size: new TextEncoder().encode(value).byteLength, encryptedSize: 32,
+      createdAt: index + 1, updatedAt: index + 1, expiresAt: null, pinned: false
+    }));
+    vi.mocked(decryptIndex).mockResolvedValueOnce({ version: 1, clips, deleted: [], updatedAt: 1 });
     await mount();
-    document.querySelector<HTMLButtonElement>('.clip-actions [title="净化复制"]')!.click();
-    await vi.waitFor(() => expect(clipboard.writeText).toHaveBeenCalledWith(full.replace('&utm_source=x', '')));
-    expect(downloadBlob).toHaveBeenCalledOnce();
-    expect(clip.preview).toBe(full.slice(0, 160));
-    expect(uploadBlob).not.toHaveBeenCalled();
-    expect(saveIndex).not.toHaveBeenCalled();
-    button('复制').click();
-    await vi.waitFor(() => expect(clipboard.writeText).toHaveBeenLastCalledWith(full));
-    expect(downloadBlob).toHaveBeenCalledOnce();
+    const links = [...document.querySelectorAll<HTMLAnchorElement>('.open-link')];
+    expect(links).toHaveLength(1);
+    expect(links[0].getAttribute('href')).toBe('https://example.com/path?q=1');
+    expect(links[0].target).toBe('_blank');
+    expect(links[0].rel).toContain('noopener');
   });
 });
 
