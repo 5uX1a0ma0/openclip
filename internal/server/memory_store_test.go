@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"sync"
 
@@ -10,19 +11,21 @@ import (
 )
 
 type memoryStore struct {
-	mu    sync.Mutex
-	group map[string]storage.Group
-	index map[string][]byte
-	blob  map[string]map[string][]byte
-	push  map[string][]storage.PushSubscription
+	mu        sync.Mutex
+	group     map[string]storage.Group
+	index     map[string][]byte
+	blob      map[string]map[string][]byte
+	push      map[string][]storage.PushSubscription
+	transfers map[string][]byte
 }
 
 func newMemoryStore() *memoryStore {
 	return &memoryStore{
-		group: make(map[string]storage.Group),
-		index: make(map[string][]byte),
-		blob:  make(map[string]map[string][]byte),
-		push:  make(map[string][]storage.PushSubscription),
+		group:     make(map[string]storage.Group),
+		transfers: make(map[string][]byte),
+		index:     make(map[string][]byte),
+		blob:      make(map[string]map[string][]byte),
+		push:      make(map[string][]storage.PushSubscription),
 	}
 }
 
@@ -111,5 +114,46 @@ func (m *memoryStore) DeleteBlob(_ context.Context, groupID string, clipID strin
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.blob[groupID], clipID)
+	return nil
+}
+
+func (m *memoryStore) ReadTransfer(_ context.Context, groupID, id string) (storage.Transfer, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var t storage.Transfer
+	raw, ok := m.transfers[groupID+"/"+id]
+	if !ok {
+		return t, storage.ErrNotFound
+	}
+	err := json.Unmarshal(raw, &t)
+	return t, err
+}
+func (m *memoryStore) WriteTransfer(_ context.Context, t storage.Transfer) error {
+	raw, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.transfers[t.GroupID+"/"+t.ID] = raw
+	return nil
+}
+func (m *memoryStore) ListTransfers(_ context.Context) ([]storage.Transfer, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	result := []storage.Transfer{}
+	for _, raw := range m.transfers {
+		var t storage.Transfer
+		if err := json.Unmarshal(raw, &t); err != nil {
+			return nil, err
+		}
+		result = append(result, t)
+	}
+	return result, nil
+}
+func (m *memoryStore) DeleteTransfer(_ context.Context, groupID, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.transfers, groupID+"/"+id)
 	return nil
 }

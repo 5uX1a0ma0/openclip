@@ -1,9 +1,11 @@
+import { abortError, checkAbort, abortable } from './abort';
 import { bytesToArrayBuffer, decryptChunkBytes, encryptChunkBytes } from './crypto';
 
 type CryptoWorkerAction = 'encrypt-chunk' | 'decrypt-chunk';
 
 type CryptoWorkerRequest = {
   id: number;
+  taskId?: string;
   action: CryptoWorkerAction;
   key: CryptoKey;
   data: ArrayBuffer;
@@ -23,6 +25,8 @@ type PendingRequest = {
 
 type CryptoWorkerOptions = {
   transfer?: boolean;
+  signal?: AbortSignal;
+  taskId?: string;
 };
 
 let worker: Worker | null = null;
@@ -56,7 +60,7 @@ export function closeCryptoWorker() {
   }
   workerReady = false;
   for (const request of pending.values()) {
-    request.reject(new Error('加解密任务已取消'));
+    request.reject(abortError());
   }
   pending.clear();
 }
@@ -69,9 +73,10 @@ async function runCryptoWorker(
   options: CryptoWorkerOptions,
   fallback: () => Promise<Uint8Array>
 ): Promise<Uint8Array> {
+  checkAbort(options.signal);
   const instance = ensureCryptoWorker();
   if (!instance) {
-    return fallback();
+    return abortable(fallback(), options.signal);
   }
 
   const id = nextRequestId;
@@ -79,8 +84,8 @@ async function runCryptoWorker(
   const fallbackSafe = options.transfer !== true || !workerReady;
   const data = transferableBuffer(input, options.transfer === true && workerReady);
   const aadData = transferableBuffer(aad);
-  const request: CryptoWorkerRequest = { id, action, key, data, aad: aadData };
-  return new Promise((resolve, reject) => {
+  const request: CryptoWorkerRequest = { id, taskId: options.taskId, action, key, data, aad: aadData };
+  const result = new Promise<Uint8Array>((resolve, reject) => {
     pending.set(id, { resolve, reject, fallback, fallbackSafe });
     try {
       instance.postMessage(request, [data, aadData]);
@@ -91,6 +96,9 @@ async function runCryptoWorker(
       void fallback().then(resolve, reject);
     }
   });
+  const abort = () => { pending.delete(id); instance.postMessage({ action: 'cancel', id, taskId: options.taskId }); };
+  options.signal?.addEventListener('abort', abort, { once: true });
+  try { return await abortable(result, options.signal); } finally { options.signal?.removeEventListener('abort', abort); }
 }
 
 function ensureCryptoWorker(): Worker | null {

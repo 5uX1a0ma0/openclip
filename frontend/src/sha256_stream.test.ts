@@ -28,3 +28,21 @@ function patternedBytes(size: number) {
   }
   return bytes;
 }
+
+describe('hash cancellation', () => {
+  it('cancels a pending stream reader and preserves AbortError', async () => {
+    const controller = new AbortController();
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } });
+    const blob = { stream: () => stream } as unknown as Blob;
+    const pending = sha256BlobFallback(blob, controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(cancelled).toBe(true);
+  });
+  it('checks cancellation before a fallback slice read', async () => {
+    const controller = new AbortController(); controller.abort();
+    const blob = { size: 20, slice: () => { throw new Error('read should not start'); } } as unknown as Blob;
+    await expect(sha256BlobFallback(blob, controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  });
+});

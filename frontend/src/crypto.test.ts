@@ -8,7 +8,7 @@ import {
   encryptBytes,
   encryptChunkBytes,
   generateVaultKey,
-  importVaultKey
+  importVaultKey, validateIndex, decryptIndex, encryptIndex
 } from './crypto';
 import { Sha256 } from './sha256';
 
@@ -81,5 +81,42 @@ describe('sha256 fallback', () => {
 
     const expected = new Uint8Array(await crypto.subtle.digest('SHA-256', input));
     expect(hasher.digest()).toEqual(expected);
+  });
+});
+
+describe('key and authenticated data integrity', () => {
+  it('uses the decoded 32-byte invitation key directly', async () => {
+    const raw = crypto.getRandomValues(new Uint8Array(32));
+    const key = await importVaultKey(bytesToBase64Url(raw));
+    const reference = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
+    const envelope = await encryptBytes(key, encoder.encode('direct key'));
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: envelope.slice(4,16), tagLength: 128 }, reference, envelope.slice(16));
+    expect(new TextDecoder().decode(plain)).toBe('direct key');
+  });
+  it('rejects a wrong key and nonce, ciphertext, tag or version tampering', async () => {
+    const key = await importVaultKey(generateVaultKey());
+    const envelope = await encryptBytes(key, encoder.encode('authentication'));
+    await expect(decryptBytes(await importVaultKey(generateVaultKey()), envelope)).rejects.toThrow();
+    for (const offset of [0,4,16,envelope.length-1]) {
+      const modified = envelope.slice(); modified[offset] ^= 1;
+      await expect(decryptBytes(key, modified)).rejects.toThrow();
+    }
+    await expect(decryptBytes(key, envelope.slice(0,31))).rejects.toThrow('长度');
+    expect(await encryptBytes(key, encoder.encode('authentication'))).not.toEqual(envelope);
+  });
+});
+
+describe('decrypted index validation', () => {
+  const clip = { id: 'old', blobId: 'old', kind: 'text' as const, name: 'text', mime: 'text/plain', preview: 'hello', size: 5, encryptedSize: 37, createdAt: 1, updatedAt: 1, expiresAt: null, pinned: true };
+  it('reads historical indexes without the newer optional fields', async () => {
+    const key = await importVaultKey(generateVaultKey());
+    const index = { version: 1 as const, updatedAt: 1, clips: [clip], deleted: [] };
+    expect(await decryptIndex(key, await encryptIndex(key,index))).toEqual(index);
+  });
+  it.each([{ size: -1 }, { size: Infinity }, { kind: 'script' }, { contentHash: 'bad' }, { encryptedSize: 1 }, { chunks: [] }])('rejects malformed metadata %s', (change) => {
+    expect(() => validateIndex({ version: 1, updatedAt: 1, clips: [{ ...clip,...change }], deleted: [] })).toThrow('结构');
+  });
+  it('rejects malformed chunk manifests', () => {
+    expect(() => validateIndex({ version: 1, updatedAt: 1, clips: [{ ...clip,encryption:'aes-gcm-chunked-v1',chunkSize:3,chunkSetId:'set',chunks:[{blobId:'old',size:3,encryptedSize:35}],encryptedSize:35 }], deleted: [] })).toThrow();
   });
 });

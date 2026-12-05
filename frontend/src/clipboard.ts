@@ -1,3 +1,4 @@
+import { abortable, checkAbort } from './abort';
 import { bytesToArrayBuffer, bytesToBase64Url } from './crypto';
 import type { ClipEntry } from './types';
 
@@ -264,51 +265,116 @@ export async function writeTextClipToClipboard(nav: RichClipboard, loadText: () 
     } else {
       throw new Error('unsupported');
     }
-  } catch {
+  } catch (error) {
     await pending; // Preserve content loading errors and make retries use the cached plaintext.
-    throw new Error('复制失败，请允许剪贴板写入后重试。');
+    const failure = new Error('复制失败，请允许剪贴板写入后重试。');
+    if (error instanceof Error) failure.name = error.name;
+    throw failure;
+  }
+}
+
+export type ClipboardSupport = 'supported' | 'unsupported' | 'unknown';
+export type ClipboardCapabilities = { text: ClipboardSupport; image: ClipboardSupport; file: 'unsupported' };
+export type ClipboardOutcome = { kind: 'text' | 'image'; result: 'success' | 'permission' | 'format' | 'error'; host: string; time: number };
+export const clipboardOutcomes: ClipboardOutcome[] = [];
+
+export function clipboardCapabilities(nav: RichClipboard | undefined = globalThis.navigator?.clipboard, secure = globalThis.isSecureContext): ClipboardCapabilities {
+  const caps: ClipboardCapabilities = { text: 'unsupported', image: 'unsupported', file: 'unsupported' };
+  if (secure === false || !nav) return caps;
+  if (typeof nav.writeText === 'function') caps.text = 'supported';
+  if (typeof nav.write !== 'function' || typeof ClipboardItem === 'undefined') return caps;
+  const support = (mime: string): ClipboardSupport => {
+    if (typeof ClipboardItem.supports !== 'function') return 'unknown';
+    try { return ClipboardItem.supports(mime) ? 'supported' : 'unsupported'; } catch { return 'unknown'; }
+  };
+  if (caps.text !== 'supported') caps.text = support('text/plain');
+  caps.image = support('image/png');
+  return caps;
+}
+
+export function recordClipboardOutcome(kind: 'text' | 'image', error?: unknown) {
+  const name = error instanceof Error ? error.name : '';
+  const nav = globalThis.navigator as Navigator & { userAgentData?: { platform?: string } };
+  clipboardOutcomes.push({ kind, result: !error ? 'success' : name === 'NotSupportedError' ? 'format' : name === 'NotAllowedError' ? 'permission' : 'error',
+    host: `${nav?.userAgentData?.platform || nav?.platform || ''} ${nav?.userAgent || ''} touch=${nav?.maxTouchPoints || 0} standalone=${globalThis.matchMedia?.('(display-mode: standalone)').matches || false}`, time: Date.now() });
+  if (clipboardOutcomes.length > 50) clipboardOutcomes.shift();
+}
+
+export async function imageToPNG(blob: Blob, signal?: AbortSignal): Promise<Blob> {
+  checkAbort(signal);
+  // Even PNG inputs are decoded, so malformed data never reports a successful copy.
+  let bitmap: ImageBitmap | undefined;
+  if (typeof createImageBitmap === 'function') {
+    try { bitmap = await createImageBitmap(blob); } catch { /* Try the image-element decoder. */ }
+  }
+  if (signal?.aborted) { bitmap?.close(); checkAbort(signal); }
+  let source: CanvasImageSource;
+  let width: number;
+  let height: number;
+  let imageURL: string | undefined;
+  try {
+    if (bitmap) { source = bitmap; width = bitmap.width; height = bitmap.height; }
+    else {
+      if (typeof Image === 'undefined' || typeof document === 'undefined') throw new Error('图片解码失败');
+      const image = new Image();
+      imageURL = URL.createObjectURL(blob);
+      await abortable(new Promise<void>((resolve, reject) => {
+        image.onload = () => resolve(); image.onerror = () => reject(new Error('图片解码失败')); image.src = imageURL!;
+      }), signal);
+      source = image; width = image.naturalWidth; height = image.naturalHeight;
+    }
+    checkAbort(signal);
+    if (!width || !height) throw new Error('图片解码失败');
+    if (typeof OffscreenCanvas !== 'undefined') {
+      const canvas = new OffscreenCanvas(width, height);
+      const context = canvas.getContext('2d');
+      if (context) {
+        try { context.drawImage(source, 0, 0); return await canvas.convertToBlob({ type: 'image/png' }); }
+        catch { checkAbort(signal); /* Try the HTML canvas encoder. */ }
+      }
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = width; canvas.height = height;
+    const context = canvas.getContext('2d');
+    if (!context) throw new DOMException('图片格式不支持', 'NotSupportedError');
+    context.drawImage(source, 0, 0);
+    return await new Promise<Blob>((resolve, reject) => canvas.toBlob((png) => png ? resolve(png) : reject(new Error('图片解码失败')), 'image/png'));
+  } finally { bitmap?.close(); if (imageURL) URL.revokeObjectURL(imageURL); }
+}
+
+export async function writePNGToClipboard(nav: RichClipboard, png: Blob | Promise<Blob>): Promise<void> {
+  if (clipboardCapabilities(nav).image === 'unsupported' || !nav.write) throw new DOMException('图片格式不支持', 'NotSupportedError');
+  const pending = Promise.resolve(png);
+  void pending.catch(() => undefined);
+  try {
+    // This invocation remains synchronous with the click, including when preparation is pending.
+    await nav.write([new ClipboardItem({ 'image/png': png })]);
+    await pending;
+    recordClipboardOutcome('image');
+  } catch (error) {
+    let failure = error;
+    try { await pending; } catch (preparationError) { failure = preparationError; }
+    recordClipboardOutcome('image', failure);
+    throw failure;
   }
 }
 
 export async function writeBinaryClipToClipboard(
   nav: RichClipboard,
   clip: ClipEntry,
-  loadPlain: () => Promise<Uint8Array>
-): Promise<'exact' | 'native' | 'app-only'> {
-  const label = clip.kind === 'image' ? '图片' : '文件';
-  if (!nav.write || typeof ClipboardItem === 'undefined') {
-    throw new Error(`当前浏览器不支持复制${label}到系统剪贴板，请使用下载。`);
-  }
-  const mime = clip.mime || (clip.kind === 'image' ? 'image/png' : 'application/octet-stream');
-  // Start the write in the click handler, before downloads/decryption consume user activation.
-  const plain = loadPlain();
-  const native = plain.then((bytes) => new Blob([bytesToArrayBuffer(bytes)], { type: mime }));
-  const payload = plain.then((bytes) => buildAppClipboardPayload(clip, bytes, clip.contentHash));
-  // Constructors can reject unsupported formats before consuming these promises.
-  void native.catch(() => undefined);
-  void payload.catch(() => undefined);
-  const supports = (type: string) => typeof ClipboardItem.supports !== 'function' || ClipboardItem.supports(type);
-  const attempts: { data: Record<string, Promise<Blob>>; mode: 'exact' | 'native' | 'app-only' }[] = [];
-  if (supports(mime) && supports(appClipboardPayloadClipboardType)) {
-    attempts.push({ data: { [mime]: native, [appClipboardPayloadClipboardType]: payload }, mode: 'exact' });
-  }
-  // Images should stay usable outside the app; files need the exact custom fallback.
-  const nativeAttempt = { data: { [mime]: native }, mode: 'native' as const };
-  const appAttempt = { data: { [appClipboardPayloadClipboardType]: payload }, mode: 'app-only' as const };
-  attempts.push(...(clip.kind === 'image' ? [nativeAttempt, appAttempt] : [appAttempt, nativeAttempt]));
-  let lastError: unknown;
-  for (const attempt of attempts) {
-    try {
-      await nav.write([new ClipboardItem(attempt.data)]);
-      return attempt.mode;
-    } catch (err) {
-      lastError = err;
-      // Surface download/decryption errors instead of disguising them as MIME failures.
-      await plain;
-    }
-  }
-  const detail = lastError instanceof Error ? lastError.message : String(lastError);
-  throw new Error(`复制${label}失败：浏览器拒绝剪贴板写入或不支持此格式。请允许此站点读写剪贴板，或使用下载。${detail ? `（${detail}）` : ''}`);
+  loadPlain: () => Promise<Uint8Array>,
+  options: { signal?: AbortSignal; onPrepared?: (png: Blob) => void } = {}
+): Promise<'native'> {
+  if (clip.kind !== 'image') throw new DOMException('请使用下载', 'NotSupportedError');
+  if (clipboardCapabilities(nav).image === 'unsupported') throw new DOMException('图片格式不支持，请使用下载', 'NotSupportedError');
+  const png = loadPlain().then((bytes) => imageToPNG(new Blob([bytesToArrayBuffer(bytes)], { type: clip.mime || 'image/png' }), options.signal))
+    .then((blob) => { checkAbort(options.signal); options.onPrepared?.(blob); return blob; });
+  await writePNGToClipboard(nav, png);
+  return 'native';
+}
+
+export function imageCopyLabel(clip: ClipEntry): string {
+  return /image\/(gif|webp|apng|avif)/i.test(clip.mime) ? '复制当前帧' : '复制';
 }
 
 

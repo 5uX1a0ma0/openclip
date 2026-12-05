@@ -1,0 +1,47 @@
+<!doctype html><html><body><button id="copy" style="width:100px;height:50px"></button><script type="module">
+import * as clipboard from '/src/clipboard.ts';
+import * as encryption from '/src/crypto.ts';
+import { sha256BlobFast } from '/src/sha256_worker_client.ts';
+import { runOrderedChunkPipeline } from '/src/chunk_pipeline.ts';
+window.ready = false;
+window.copyState = 'idle';
+window.runImages = async () => {
+ const results=[];
+ for (const file of ['sample.png','sample.jpg','sample.webp','animated.gif']) {
+  const source=await (await fetch(`/tests/fixtures/${file}`)).blob();
+  const png=await clipboard.imageToPNG(source);
+  const decoded=await createImageBitmap(png);
+  results.push({file,mime:png.type,width:decoded.width,height:decoded.height,size:png.size});decoded.close();
+ }
+ const bitmap=window.createImageBitmap;const canvas=window.OffscreenCanvas;
+ window.createImageBitmap=undefined;window.OffscreenCanvas=undefined;
+ try { const png=await clipboard.imageToPNG(await (await fetch('/tests/fixtures/sample.jpg')).blob());const image=await bitmap(png);results.push({file:'HTML fallback',mime:png.type,width:image.width,height:image.height});image.close(); }
+ finally {window.createImageBitmap=bitmap;window.OffscreenCanvas=canvas;}
+ try {await clipboard.imageToPNG(new Blob(['bad image']));throw new Error('invalid image accepted');}catch(e){if(!e.message.includes('解码'))throw e;}
+ return results;
+};
+const source=await (await fetch('/tests/fixtures/sample.jpg')).arrayBuffer();
+document.querySelector('#copy').onclick=() => {
+ window.copyState='pending';
+ void clipboard.writeBinaryClipToClipboard(navigator.clipboard,{kind:'image',mime:'image/jpeg'}, async()=>{await new Promise(r=>setTimeout(r,30));return new Uint8Array(source);})
+  .then(async()=>{const items=await navigator.clipboard.read();const blob=await items[0].getType('image/png');const bitmap=await createImageBitmap(blob);window.copyState={types:items[0].types,mime:blob.type,width:bitmap.width,height:bitmap.height};bitmap.close();})
+  .catch(e=>window.copyState={error:e.message,name:e.name});
+};
+window.runPerformance = async (baseline) => {
+ const raw=encryption.generateVaultKey();const key=await encryption.importVaultKey(raw);const aad=new TextEncoder().encode('benchmark-aad');
+ const unit=new Uint8Array(4*1024*1024);unit.fill(73);
+ const measure=async(mod,size)=>{let encryptMs=0,decryptMs=0;for(let offset=0;offset<size;offset+=unit.length){const plain=unit.subarray(0,Math.min(unit.length,size-offset));let at=performance.now();const envelope=await mod.encryptChunkBytes(key,plain,aad);encryptMs+=performance.now()-at;at=performance.now();await mod.decryptChunkBytes(key,envelope,aad);decryptMs+=performance.now()-at;}return {encryptMs,decryptMs};};
+ for(let i=0;i<5;i++){await measure(baseline,16*1024*1024);await measure(encryption,16*1024*1024);}
+ const output=[];
+ for(const mib of [1,16,64,512]){
+  const base=[],current=[];for(let repeat=0;repeat<5;repeat++){if(repeat%2){current.push(await measure(encryption,mib*1024*1024));base.push(await measure(baseline,mib*1024*1024));}else{base.push(await measure(baseline,mib*1024*1024));current.push(await measure(encryption,mib*1024*1024));}}
+  const median=(samples,key)=>samples.map(x=>x[key]).sort((a,b)=>a-b)[2];
+  const blob=new Blob(Array.from({length:Math.ceil(mib/4)},(_,i)=>unit.subarray(0,Math.min(unit.length,(mib-i*4)*1024*1024))));let at=performance.now();await sha256BlobFast(blob);const hashMs=performance.now()-at;
+  output.push({mib,baseEncryptMs:median(base,'encryptMs'),encryptMs:median(current,'encryptMs'),baseDecryptMs:median(base,'decryptMs'),decryptMs:median(current,'decryptMs'),hashMs});
+ }
+ const network=[];
+ for(const concurrency of [1,3]){let peak=0,active=0;const at=performance.now();await runOrderedChunkPipeline(16,2,async i=>i,async i=>{active++;peak=Math.max(peak,active);await new Promise(r=>setTimeout(r,20));active--;return i;},{ordered:false,consumeConcurrency:concurrency,capacity:5});network.push({concurrency,peak,ms:performance.now()-at});}
+ return {cpu:output,simulatedNetwork:network};
+};
+window.ready = true;
+</script></body></html>

@@ -35,6 +35,7 @@ var (
 )
 
 type Config struct {
+	Context           context.Context
 	AllowedOrigin     string
 	CreatePassword    string
 	MaxBlobBytes      int64
@@ -47,13 +48,15 @@ type Config struct {
 }
 
 type API struct {
-	cfg        Config
-	store      storage.Store
-	limiter    *RateLimiter
-	events     *IndexEventHub
-	nonces     *NonceStore
-	push       PushSender
-	indexLocks [32]sync.Mutex
+	cfg          Config
+	store        storage.Store
+	limiter      *RateLimiter
+	chunkLimiter *RateLimiter
+	transfers    transferRuntime
+	events       *IndexEventHub
+	nonces       *NonceStore
+	push         PushSender
+	indexLocks   [32]sync.Mutex
 }
 
 type signedBody struct {
@@ -73,11 +76,13 @@ func New(cfg Config, store storage.Store) http.Handler {
 		cfg.StaticDir = "frontend/dist"
 	}
 	api := &API{
-		cfg:     cfg,
-		store:   store,
-		limiter: NewRateLimiter(120, time.Minute),
-		events:  NewIndexEventHub(),
-		nonces:  NewNonceStore(5 * time.Minute),
+		cfg:          cfg,
+		store:        store,
+		limiter:      NewRateLimiter(120, time.Minute),
+		chunkLimiter: NewRateLimiter(600, time.Minute),
+		transfers:    transferRuntime{active: make(map[string]map[int]*activeChunk)},
+		events:       NewIndexEventHub(),
+		nonces:       NewNonceStore(5 * time.Minute),
 	}
 	api.push = cfg.PushSender
 	if api.push == nil && cfg.VAPIDPublicKey != "" && cfg.VAPIDPrivateKey != "" && cfg.VAPIDSubject != "" {
@@ -97,7 +102,15 @@ func New(cfg Config, store storage.Store) http.Handler {
 	mux.HandleFunc("POST /api/v1/groups/{groupID}/blobs", api.withGroupAuth(api.postBlob))
 	mux.HandleFunc("GET /api/v1/groups/{groupID}/blobs/{clipID}", api.withGroupAuth(api.getBlob))
 	mux.HandleFunc("DELETE /api/v1/groups/{groupID}/blobs/{clipID}", api.withGroupAuth(api.deleteBlob))
+	mux.HandleFunc("POST /api/v1/groups/{groupID}/transfers", api.withGroupAuth(api.postTransfer))
+	mux.HandleFunc("GET /api/v1/groups/{groupID}/transfers/{transferID}", api.withGroupAuth(api.getTransfer))
+	mux.HandleFunc("PUT /api/v1/groups/{groupID}/transfers/{transferID}/chunks/{chunkIndex}", api.withGroupAuth(api.putTransferChunk))
+	mux.HandleFunc("POST /api/v1/groups/{groupID}/transfers/{transferID}/commit", api.withGroupAuth(api.commitTransfer))
+	mux.HandleFunc("DELETE /api/v1/groups/{groupID}/transfers/{transferID}", api.withGroupAuth(api.deleteTransfer))
 	mux.HandleFunc("/", api.static)
+	if cfg.Context != nil {
+		go api.maintainTransfers(cfg.Context)
+	}
 
 	return api.securityHeaders(api.cors(api.rateLimit(mux)))
 }
@@ -109,7 +122,7 @@ func (a *API) health(w http.ResponseWriter, _ *http.Request) {
 func (a *API) runtimeConfig(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"chunkPlainBytes": a.chunkPlainBytes(),
-		"maxBlobBytes":     a.cfg.MaxBlobBytes,
+		"maxBlobBytes":    a.cfg.MaxBlobBytes,
 		"webPushEnabled":  a.push != nil && a.cfg.VAPIDPublicKey != "",
 		"vapidPublicKey":  a.cfg.VAPIDPublicKey,
 	})
@@ -442,7 +455,7 @@ func (a *API) withGroupAuth(next func(http.ResponseWriter, *http.Request, string
 			return
 		}
 
-		body, err := readSignedBody(w, r, a.cfg.MaxBlobBytes+4096)
+		body, err := readSignedBody(w, r, a.cfg.MaxBlobBytes*2+4096)
 		if err != nil {
 			writeError(w, http.StatusRequestEntityTooLarge, "request too large")
 			return
@@ -543,7 +556,12 @@ func (a *API) cors(next http.Handler) http.Handler {
 func (a *API) rateLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := clientIP(r, a.cfg.TrustProxyHeaders)
-		if !a.limiter.Allow(key) {
+		limiter := a.limiter
+		if strings.Contains(r.URL.Path, "/chunks/") || (r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/")) {
+			limiter = a.chunkLimiter
+		}
+		if !limiter.Allow(key) {
+			w.Header().Set("Retry-After", "60")
 			writeError(w, http.StatusTooManyRequests, "too many requests")
 			return
 		}

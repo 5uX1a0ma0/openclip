@@ -1,101 +1,67 @@
+import { abortError } from './abort';
+
+export type PipelineOptions = {
+  consumeConcurrency?: number;
+  capacity?: number;
+  ordered?: boolean;
+  signal?: AbortSignal;
+  networkConcurrency?: () => number;
+  preparationConcurrency?: () => number;
+};
+
+// Capacity counts preparation, ready buffers and active consumers together.
 export async function runOrderedChunkPipeline<T, R>(
   count: number,
   prepareConcurrency: number,
   prepare: (index: number) => Promise<T>,
-  consume: (value: T, index: number) => Promise<R>
+  consume: (value: T, index: number) => Promise<R>,
+  options: PipelineOptions = {}
 ): Promise<R[]> {
-  if (count <= 0) {
-    return [];
-  }
-
-  const capacity = Math.max(1, Math.floor(prepareConcurrency) || 1);
+  if (count <= 0) return [];
+  const preparation = Math.max(1, Math.floor(prepareConcurrency) || 1);
+  const consumption = Math.max(1, options.consumeConcurrency || 1);
+  const capacity = Math.max(1, options.capacity || preparation);
   const ready = new Map<number, T>();
   const results = new Array<R>(count);
-  let nextToPrepare = 0;
-  let nextToConsume = 0;
+  let next = 0;
+  let orderedIndex = 0;
   let preparing = 0;
-  let consuming = false;
-  let failure: { error: unknown } | null = null;
-  let settled = false;
-
-  return new Promise<R[]>((resolve, reject) => {
-    const fail = (error: unknown) => {
-      if (settled || failure) {
-        return;
-      }
-      failure = { error };
-      if (!consuming) {
-        settled = true;
-        reject(error);
-      }
-    };
-
+  let consuming = 0;
+  let finished = 0;
+  let failed = false;
+  let failure: unknown;
+  return new Promise((resolve, reject) => {
+    const fail = (error: unknown) => { if (!failed) { failed = true; failure = error; } pump(); };
+    const abort = () => fail(abortError());
+    const finish = () => options.signal?.removeEventListener('abort', abort);
     const pump = () => {
-      if (settled || failure) {
+      if (failed) {
+        ready.clear();
+        if (!preparing && !consuming) { finish(); reject(failure); }
         return;
       }
-      while (nextToPrepare < count && preparing + ready.size + (consuming ? 1 : 0) < capacity) {
-        const index = nextToPrepare;
-        nextToPrepare += 1;
-        preparing += 1;
-        void Promise.resolve()
-          .then(() => prepare(index))
-          .then(
-            (value) => {
-              preparing -= 1;
-              if (settled) {
-                return;
-              }
-              ready.set(index, value);
-              pump();
-            },
-            (error) => {
-              preparing -= 1;
-              fail(error);
-            }
-          );
+      if (finished === count) { finish(); resolve(results); return; }
+      while (next < count && preparing < Math.min(preparation, options.preparationConcurrency?.() || preparation) && preparing + ready.size + consuming < capacity) {
+        const index = next++;
+        preparing++;
+        void Promise.resolve().then(() => { if (failed) throw failure; return prepare(index); }).then((value) => {
+          preparing--; if (!failed) ready.set(index, value); pump();
+        }, (error) => { preparing--; fail(error); });
       }
-
-      if (!consuming && ready.has(nextToConsume)) {
-        const index = nextToConsume;
-        const value = ready.get(index) as T;
+      const allowed = Math.min(consumption, options.networkConcurrency?.() || consumption);
+      while (consuming < allowed && ready.size) {
+        const index = options.ordered === false ? ready.keys().next().value! : orderedIndex;
+        if (!ready.has(index)) break;
+        const value = ready.get(index)!;
         ready.delete(index);
-        consuming = true;
-        void Promise.resolve()
-          .then(() => consume(value, index))
-          .then(
-            (result) => {
-              consuming = false;
-              if (settled) {
-                return;
-              }
-              results[index] = result;
-              nextToConsume += 1;
-              if (failure) {
-                settled = true;
-                reject(failure.error);
-                return;
-              }
-              if (nextToConsume === count) {
-                settled = true;
-                resolve(results);
-                return;
-              }
-              pump();
-            },
-            (error) => {
-              consuming = false;
-              if (failure) {
-                settled = true;
-                reject(error);
-                return;
-              }
-              fail(error);
-            }
-          );
+        consuming++;
+        orderedIndex++;
+        void Promise.resolve().then(() => { if (failed) throw failure; return consume(value, index); }).then((result) => {
+          consuming--; results[index] = result; finished++; pump();
+        }, (error) => { consuming--; fail(error); });
       }
     };
-
-    pump();
+    options.signal?.addEventListener('abort', abort, { once: true });
+    if (options.signal?.aborted) abort(); else pump();
   });
 }

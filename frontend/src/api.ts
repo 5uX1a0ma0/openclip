@@ -1,3 +1,4 @@
+import { abortError, checkAbort } from './abort';
 import type { BlobResponse, GroupAuth, GroupMetadata, IndexEvent, IndexResponse, RuntimeConfig } from './types';
 import { bytesToArrayBuffer, bytesToBase64Url } from './crypto';
 
@@ -11,6 +12,7 @@ export type TransferProgress = { loaded: number; total?: number };
 export class ApiError extends Error {
   readonly status: number;
   readonly detail: string;
+  retryAfter?: number;
 
   constructor(status: number, message: string, detail = '') {
     super(message);
@@ -64,44 +66,65 @@ export async function fetchRuntimeConfig(): Promise<RuntimeConfig> {
   return apiFetch<RuntimeConfig>('/api/v1/runtime-config');
 }
 
-export async function fetchIndex(auth: GroupAuth): Promise<IndexResponse> {
-  return signedJSON(auth, `/api/v1/groups/${encodeURIComponent(auth.id)}/index`, 'GET');
+export async function fetchIndex(auth: GroupAuth, signal?: AbortSignal): Promise<IndexResponse> {
+  return signedJSON(auth, `/api/v1/groups/${encodeURIComponent(auth.id)}/index`, 'GET', undefined, signal);
 }
 
-export async function saveIndex(auth: GroupAuth, baseHash: string, blob: string, clientId = ''): Promise<{ hash: string }> {
-  return signedJSON(auth, `/api/v1/groups/${encodeURIComponent(auth.id)}/index`, 'PUT', { baseHash, blob, clientId });
+export async function saveIndex(auth: GroupAuth, baseHash: string, blob: string, clientId = '', signal?: AbortSignal): Promise<{ hash: string }> {
+  return signedJSON(auth, `/api/v1/groups/${encodeURIComponent(auth.id)}/index`, 'PUT', { baseHash, blob, clientId }, signal);
 }
 
-export async function uploadBlob(
-  auth: GroupAuth,
-  blob: Uint8Array,
-  onProgress?: (progress: TransferProgress) => void
-): Promise<BlobResponse> {
-  const path = `/api/v1/groups/${encodeURIComponent(auth.id)}/blobs`;
-  const headers = await signedHeaders(auth, 'POST', path, blob);
+export type UploadSession = {
+  id: string; groupId: string; state: 'uploading' | 'committing' | 'committed' | 'cancelling' | 'cancelled';
+  chunks: { blobId: string; size: number; hash?: string; complete: boolean }[];
+  targetHash?: string; cleanupPending?: boolean;
+};
+const transferPath = (auth: GroupAuth, id = '') => `/api/v1/groups/${encodeURIComponent(auth.id)}/transfers${id ? `/${encodeURIComponent(id)}` : ''}`;
+export function createTransfer(auth: GroupAuth, id: string, sizes: number[], signal?: AbortSignal): Promise<UploadSession> {
+  return signedJSON(auth, transferPath(auth), 'POST', { id, sizes }, signal);
+}
+export function getTransfer(auth: GroupAuth, id: string, signal?: AbortSignal): Promise<UploadSession> {
+  return signedJSON(auth, transferPath(auth, id), 'GET', undefined, signal);
+}
+export function commitTransfer(auth: GroupAuth, id: string, baseHash: string, blob: string, clientId = '', signal?: AbortSignal): Promise<UploadSession> {
+  return signedJSON(auth, `${transferPath(auth, id)}/commit`, 'POST', { baseHash, blob, clientId }, signal);
+}
+export function cancelTransfer(auth: GroupAuth, id: string, signal?: AbortSignal): Promise<UploadSession> {
+  return signedJSON(auth, transferPath(auth, id), 'DELETE', undefined, signal);
+}
+export function uploadTransferChunk(auth: GroupAuth, id: string, index: number, blob: Uint8Array, onProgress?: (progress: TransferProgress) => void, signal?: AbortSignal): Promise<BlobResponse> {
+  return uploadRequest(auth, `${transferPath(auth, id)}/chunks/${index}`, 'PUT', blob, onProgress, signal);
+}
+export function uploadBlob(auth: GroupAuth, blob: Uint8Array, onProgress?: (progress: TransferProgress) => void, signal?: AbortSignal): Promise<BlobResponse> {
+  return uploadRequest(auth, `/api/v1/groups/${encodeURIComponent(auth.id)}/blobs`, 'POST', blob, onProgress, signal);
+}
+async function uploadRequest(auth: GroupAuth, path: string, method: string, blob: Uint8Array, onProgress?: (progress: TransferProgress) => void, signal?: AbortSignal): Promise<BlobResponse> {
+  checkAbort(signal);
+  const headers = await signedHeaders(auth, method, path, blob);
   headers.set('Content-Type', 'application/octet-stream');
+  checkAbort(signal);
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
-    request.open('POST', path);
+    const abort = () => request.abort();
+    const cleanup = () => signal?.removeEventListener('abort', abort);
+    request.open(method, path);
     request.withCredentials = true;
     headers.forEach((value, key) => request.setRequestHeader(key, value));
-    request.upload.onprogress = (event) => onProgress?.({
-      loaded: event.loaded,
-      ...(event.lengthComputable ? { total: event.total } : {})
-    });
-    request.onerror = () => reject(new Error('网络请求失败'));
-    request.onabort = () => reject(new Error('上传已取消'));
+    request.upload.onprogress = (event) => { if (!signal?.aborted) onProgress?.({ loaded: event.loaded, ...(event.lengthComputable ? { total: event.total } : {}) }); };
+    request.onerror = () => { cleanup(); reject(new Error('网络请求失败')); };
+    request.onabort = () => { cleanup(); reject(abortError()); };
     request.onload = () => {
+      cleanup();
       if (request.status < 200 || request.status >= 300) {
-        reject(apiErrorFromPayload(request.status, request.statusText, request.responseText));
-        return;
+        const error = apiErrorFromPayload(request.status, request.statusText, request.responseText);
+        error.retryAfter = retryAfterMilliseconds(request.getResponseHeader('Retry-After'));
+        reject(error); return;
       }
-      try {
-        resolve(JSON.parse(request.responseText) as BlobResponse);
-      } catch {
-        reject(new Error('服务器返回了无效的上传结果'));
-      }
+      try { resolve(JSON.parse(request.responseText) as BlobResponse); }
+      catch { reject(new Error('服务器返回了无效的上传结果')); }
     };
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) { cleanup(); reject(abortError()); return; }
     request.send(bytesToArrayBuffer(blob));
   });
 }
@@ -109,10 +132,11 @@ export async function uploadBlob(
 export async function downloadBlob(
   auth: GroupAuth,
   clipId: string,
-  onProgress?: (progress: TransferProgress) => void
+  onProgress?: (progress: TransferProgress) => void,
+  signal?: AbortSignal
 ): Promise<Uint8Array> {
   const response = await signedFetch(auth, `/api/v1/groups/${encodeURIComponent(auth.id)}/blobs/${encodeURIComponent(clipId)}`, {
-    method: 'GET'
+    method: 'GET', signal
   });
   if (!response.body) {
     const bytes = new Uint8Array(await response.arrayBuffer());
@@ -125,17 +149,23 @@ export async function downloadBlob(
   const declaredLength = contentLength === null ? undefined : Number(contentLength);
   const total = declaredLength !== undefined && Number.isFinite(declaredLength) && declaredLength >= 0 ? declaredLength : undefined;
   const reader = response.body.getReader();
+  const abort = () => { void reader.cancel().catch(() => undefined); };
+  signal?.addEventListener('abort', abort, { once: true });
   const chunks: Uint8Array[] = [];
   let loaded = 0;
   try {
     while (true) {
+      checkAbort(signal);
       const { value, done } = await reader.read();
+      checkAbort(signal);
       if (done) break;
       chunks.push(value);
       loaded += value.byteLength;
       onProgress?.({ loaded, ...(total === undefined ? {} : { total }) });
     }
   } finally {
+    signal?.removeEventListener('abort', abort);
+    await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
   const bytes = new Uint8Array(loaded);
@@ -248,14 +278,15 @@ function delay(ms: number, signal: AbortSignal) {
   });
 }
 
-async function signedJSON<T>(auth: GroupAuth, path: string, method: string, payload?: unknown): Promise<T> {
+async function signedJSON<T>(auth: GroupAuth, path: string, method: string, payload?: unknown, signal?: AbortSignal): Promise<T> {
   const bodyText = payload === undefined ? undefined : JSON.stringify(payload);
   const bodyBytes = bodyText === undefined ? undefined : textEncoder.encode(bodyText);
   const response = await signedFetch(auth, path, {
     method,
     headers: bodyText === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: bodyText,
-    bodyBytes
+    bodyBytes,
+    signal
   });
   return response.json() as Promise<T>;
 }
@@ -265,11 +296,13 @@ async function signedFetch(
   path: string,
   init: RequestInit & { bodyBytes?: Uint8Array } = {}
 ): Promise<Response> {
+  checkAbort(init.signal || undefined);
   const method = (init.method || 'GET').toUpperCase();
   const headers = new Headers(init.headers);
   const bodyBytes = init.bodyBytes || new Uint8Array();
   const signed = await signedHeaders(auth, method, path, bodyBytes);
   signed.forEach((value, key) => headers.set(key, value));
+  checkAbort(init.signal || undefined);
   const response = await fetch(path, {
     ...init,
     method,
@@ -385,7 +418,9 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 async function apiErrorFromResponse(response: Response): Promise<ApiError> {
   const detail = await responseText(response);
-  return apiErrorFromPayload(response.status, response.statusText, detail);
+  const error = apiErrorFromPayload(response.status, response.statusText, detail);
+  error.retryAfter = retryAfterMilliseconds(response.headers.get('Retry-After'));
+  return error;
 }
 
 function apiErrorFromPayload(status: number, statusText: string, payload: string): ApiError {
@@ -417,4 +452,10 @@ async function responseText(response: Response): Promise<string> {
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function retryAfterMilliseconds(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value);
+  return Number.isFinite(seconds) ? Math.max(0, seconds * 1000) : Math.max(0, Date.parse(value) - Date.now()) || undefined;
 }

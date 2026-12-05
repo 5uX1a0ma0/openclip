@@ -165,7 +165,7 @@ export async function decryptChunkBytes(key: CryptoKey, envelope: Uint8Array, aa
 }
 
 async function decryptEnvelope(key: CryptoKey, envelope: Uint8Array, aad?: Uint8Array): Promise<Uint8Array> {
-  if (envelope.length <= magic.length + 12) {
+  if (envelope.length < magic.length + 12 + 16) {
     throw new Error('密文长度过短');
   }
   for (let i = 0; i < magic.length; i += 1) {
@@ -189,7 +189,7 @@ async function decryptEnvelope(key: CryptoKey, envelope: Uint8Array, aad?: Uint8
 }
 
 function aesGCMParams(nonce: Uint8Array, aad?: Uint8Array): AesGcmParams {
-  const params: AesGcmParams = { name: 'AES-GCM', iv: bytesToArrayBuffer(nonce) };
+  const params: AesGcmParams = { name: 'AES-GCM', iv: bytesToArrayBuffer(nonce), tagLength: 128 };
   if (aad) {
     params.additionalData = bytesToArrayBuffer(aad);
   }
@@ -206,13 +206,42 @@ export async function decryptIndex(key: CryptoKey, blob: string): Promise<ClipIn
     return emptyIndex();
   }
   const raw = await decryptBytes(key, base64ToBytes(blob));
-  const parsed = JSON.parse(new TextDecoder().decode(raw)) as ClipIndex;
-  return {
-    version: 1,
-    updatedAt: parsed.updatedAt || Date.now(),
-    clips: Array.isArray(parsed.clips) ? parsed.clips : [],
-    deleted: Array.isArray(parsed.deleted) ? parsed.deleted : []
-  };
+  return validateIndex(JSON.parse(new TextDecoder().decode(raw)));
+}
+
+export function validateIndex(value: unknown): ClipIndex {
+  const invalid = () => { throw new Error('加密索引结构不合法'); };
+  if (!value || typeof value !== 'object') return invalid();
+  const parsed = value as ClipIndex;
+  const integer = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+  const string = (s: unknown) => typeof s === 'string';
+  if (parsed.version !== 1 || !integer(parsed.updatedAt) || !Array.isArray(parsed.clips) || (parsed.deleted !== undefined && !Array.isArray(parsed.deleted))) return invalid();
+  const ids = new Set<string>();
+  for (const clip of parsed.clips) {
+    if (!clip || !string(clip.id) || !clip.id || ids.has(clip.id) || !string(clip.blobId) || !clip.blobId ||
+      !['text','image','file'].includes(clip.kind) || !string(clip.name) || !string(clip.mime) || !string(clip.preview) ||
+      !integer(clip.size) || clip.size > 512 * 1024 * 1024 || !integer(clip.encryptedSize) ||
+      !integer(clip.createdAt) || !integer(clip.updatedAt) || typeof clip.pinned !== 'boolean' ||
+      (clip.expiresAt !== null && !integer(clip.expiresAt)) || (clip.lastUsedAt !== undefined && !integer(clip.lastUsedAt)) ||
+      (clip.contentHash !== undefined && !/^[A-Za-z0-9_-]{43}$/.test(clip.contentHash))) return invalid();
+    ids.add(clip.id);
+    if (clip.encryption === 'aes-gcm-chunked-v1') {
+      if (!string(clip.chunkSetId) || !clip.chunkSetId || !integer(clip.chunkSize) || !clip.chunkSize ||
+        !Array.isArray(clip.chunks) || !clip.chunks.length || clip.chunks.length !== Math.ceil(clip.size / clip.chunkSize)) return invalid();
+      let total = 0; let encrypted = 0; const blobs = new Set<string>();
+      for (let i = 0; i < clip.chunks.length; i++) {
+        const chunk = clip.chunks[i];
+        if (!chunk || !string(chunk.blobId) || !chunk.blobId || blobs.has(chunk.blobId) || !integer(chunk.size) ||
+          chunk.size !== Math.min(clip.chunkSize, clip.size - i * clip.chunkSize) || chunk.encryptedSize !== chunk.size + 32) return invalid();
+        total += chunk.size; encrypted += chunk.encryptedSize; blobs.add(chunk.blobId);
+      }
+      if (total !== clip.size || encrypted !== clip.encryptedSize || clip.blobId !== clip.chunks[0].blobId) return invalid();
+    } else if ((clip.encryption !== undefined && clip.encryption !== 'aes-gcm-v1') || clip.encryptedSize !== clip.size + 32 || clip.chunks !== undefined) return invalid();
+  }
+  for (const tombstone of parsed.deleted || []) {
+    if (!tombstone || !string(tombstone.id) || !tombstone.id || !integer(tombstone.deletedAt)) return invalid();
+  }
+  return { version: 1, updatedAt: parsed.updatedAt, clips: parsed.clips, deleted: parsed.deleted || [] };
 }
 
 export function mergeIndexes(remote: ClipIndex, local: ClipIndex): ClipIndex {

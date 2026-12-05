@@ -1,10 +1,12 @@
+import { abortError, checkAbort, isAbortError } from './abort';
+import { textLinks } from './text_links';
+import { downloadDecryptedClip, pickSaveFile, retryChunk, saveDecryptedClip, transferPolicy } from './transfer_io';
 import {
   Bell,
   Camera,
   Clipboard as ClipboardIcon,
   Copy,
   Download,
-  ExternalLink,
   Eye,
   EyeOff,
   FileIcon,
@@ -39,7 +41,7 @@ import {
   remoteClipboardUnavailableMessage,
   saveIndex,
   savePushSubscription,
-  uploadBlob
+  createTransfer, getTransfer, cancelTransfer, commitTransfer, uploadTransferChunk
 } from './api';
 import {
   type CachedEncryptedChunk,
@@ -58,7 +60,7 @@ import {
   readSystemClipboardInput,
   tryReadAppClipboardInput,
   writeBinaryClipToClipboard,
-  writeTextClipToClipboard
+  writeTextClipToClipboard, clipboardCapabilities, imageCopyLabel, writePNGToClipboard, recordClipboardOutcome
 } from './clipboard';
 import { clearAppBadge, setAppBadge, clearLegacyLinkCleaningSetting, clearLegacySyncStorage } from './platform';
 import { runOrderedChunkPipeline } from './chunk_pipeline';
@@ -66,7 +68,6 @@ import {
   base64UrlToBytes,
   bytesToArrayBuffer,
   bytesToBase64Url,
-  decryptBytes,
   decryptIndex,
   emptyIndex,
   encryptBytes,
@@ -109,7 +110,6 @@ const maxTextPreviewChars = 160;
 const maxToastCount = 3;
 const maxPlainCacheEntries = 8;
 const maxPlainCacheBytes = 8 * 1024 * 1024;
-const maxChunkCryptoConcurrency = 3;
 const notificationTitle = 'OpenList Clipboard';
 const updateNotificationBody = '剪贴板内容已更新';
 type LiveState = 'offline' | 'connecting' | 'live';
@@ -142,6 +142,7 @@ type UploadedEncryptedInput = {
   chunkSetId?: string;
   chunkSize?: number;
   chunks?: ClipChunk[];
+  transferId: string;
 };
 type ExpandedTextState = {
   loading?: boolean;
@@ -160,6 +161,10 @@ export default function App() {
   const [index, setIndex] = createSignal<ClipIndex>(emptyIndex());
   const [baseHash, setBaseHash] = createSignal('');
   const [textDraft, setTextDraft] = createSignal('');
+  const [copyCapabilities, setCopyCapabilities] = createSignal(clipboardCapabilities());
+  const [preparedImages, setPreparedImages] = createSignal<Record<string, Blob>>({});
+  const [cancellable, setCancellable] = createSignal(false);
+  const [cancelling, setCancelling] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [operationLabel, setOperationLabel] = createSignal('');
   const [transfer, setTransfer] = createSignal<TransferState | null>(null);
@@ -206,11 +211,32 @@ export default function App() {
   let toastID = 0;
   const toastTimers = new Map<number, number>();
   const plainCache = new Map<string, Uint8Array>();
+  const pendingDownloadCleanups = new Set<() => void>();
+  type Task = { id: string; controller: AbortController; group: ActiveGroup | null; session?: string; committing?: boolean };
+  let task: Task | null = null;
+  let taskFinished = Promise.resolve();
+  let finishTask: (() => void) | undefined;
+  const imageTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  function clearPreparedImages() { imageTimers.forEach(clearTimeout); imageTimers.clear(); setPreparedImages({}); }
+  function forgetPreparedImage(id: string) { clearTimeout(imageTimers.get(id)); imageTimers.delete(id); setPreparedImages((items) => { const next = { ...items }; delete next[id]; return next; }); }
+  function rememberPreparedImage(id: string, png: Blob, current: Task | null) {
+    if (task !== current || current?.controller.signal.aborted) return;
+    forgetPreparedImage(id); setPreparedImages((items) => ({ ...items, [id]: png }));
+    imageTimers.set(id, setTimeout(() => forgetPreparedImage(id), 60000));
+  }
+  function cancelTask() { if (!task || task.controller.signal.aborted) return; setCancelling(true); setOperationLabel('正在中止'); clearPreparedImages(); task.controller.abort(); }
+  function taskSignal() { return task?.controller.signal; }
+  function beginTransferTask() { setCancellable(true); checkAbort(taskSignal()); }
+  let wireBytes = 0;
+  let previousLoaded = 0;
   let transferSamples: Array<{ time: number; loaded: number }> = [];
 
-  function updateTransfer(loaded: number, total?: number) {
+  function updateTransfer(loaded: number, total?: number, taskId = task?.id) {
+    if (task?.id !== taskId || task?.controller.signal.aborted) return;
     const now = performance.now();
-    transferSamples.push({ time: now, loaded });
+    wireBytes += Math.max(0, loaded - previousLoaded);
+    previousLoaded = loaded;
+    transferSamples.push({ time: now, loaded: wireBytes });
     transferSamples = transferSamples.filter((sample) => now - sample.time <= 3000).slice(-8);
     const first = transferSamples[0];
     const last = transferSamples[transferSamples.length - 1];
@@ -221,6 +247,7 @@ export default function App() {
   }
 
   function startTransfer(total?: number) {
+    wireBytes = 0; previousLoaded = 0;
     transferSamples = [];
     updateTransfer(0, total);
   }
@@ -404,6 +431,8 @@ export default function App() {
   });
 
   onCleanup(() => {
+    cancelTask();
+    clearPreparedImages();
     window.removeEventListener('paste', handlePaste);
     window.removeEventListener('dragover', preventDefault);
     window.removeEventListener('drop', handleDrop);
@@ -420,6 +449,8 @@ export default function App() {
     closeCryptoWorker();
     closeSha256Worker();
     plainCache.clear();
+    pendingDownloadCleanups.forEach((cleanup) => cleanup());
+    pendingDownloadCleanups.clear();
     Object.values(previewUrls()).forEach(URL.revokeObjectURL);
     toastTimers.forEach((timer) => window.clearTimeout(timer));
     toastTimers.clear();
@@ -547,6 +578,7 @@ export default function App() {
 
   async function activateExistingGroup(saved: SavedGroup) {
     const opened = await activateGroup(saved);
+    clearPreparedImages();
     closeIndexEvents();
     clearPreviewUrls();
     clearExpandedText();
@@ -569,6 +601,8 @@ export default function App() {
   }
 
   function leaveGroup() {
+    cancelTask();
+    clearPreparedImages();
     closeIndexEvents();
     clearPreviewUrls();
     clearExpandedText();
@@ -604,6 +638,7 @@ export default function App() {
   }
 
   async function switchGroup(groupID: string) {
+    if (busy()) { if (!cancellable()) return; cancelTask(); await taskFinished; }
     const saved = groups().find((group) => group.id === groupID);
     if (!saved) {
       return;
@@ -862,34 +897,45 @@ export default function App() {
     })();
   }
 
-  async function persist(next: ClipIndex, group = activeGroup(), hash = baseHash()) {
-    if (!group) {
-      throw new Error('请先打开一个剪贴板');
-    }
-    const encrypted = await encryptIndex(group.vaultCryptoKey, next);
-    try {
-      const saved = await saveIndex(group, hash, encrypted, clientId);
-      setIndex(next);
-      setBaseHash(saved.hash);
-      return;
-    } catch (err) {
-      if (apiErrorStatus(err) !== 409) {
-        handleRemoteFatalError(err, group);
-        throw err;
+  async function persist(next: ClipIndex, group = activeGroup(), hash = baseHash(), session?: string) {
+    if (!group) throw new Error('请先打开一个剪贴板');
+    const current = task;
+    let candidate = next;
+    let candidateHash = hash;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      checkAbort(current?.controller.signal);
+      const encrypted = await encryptIndex(group.vaultCryptoKey, candidate);
+      try {
+        let savedHash: string;
+        if (session) {
+          setOperationLabel('提交中');
+          if (current) current.committing = true;
+          try {
+            const saved = await commitTransfer(group, session, candidateHash, encrypted, clientId, current?.controller.signal);
+            if (saved.state !== 'committed') throw new Error('提交结果待确认');
+            savedHash = saved.targetHash!;
+          } catch (error) {
+            if (apiErrorStatus(error) === 409) throw error;
+            const confirmationController = new AbortController();
+            const timeout = setTimeout(() => confirmationController.abort(), 5000);
+            try {
+              const saved = await getTransfer(group, session, confirmationController.signal);
+              if (saved.state !== 'committed') throw error;
+              savedHash = saved.targetHash!;
+            } finally { clearTimeout(timeout); }
+          }
+          if (current) { current.session = undefined; current.committing = false; }
+        } else { savedHash = (await saveIndex(group, candidateHash, encrypted, clientId, current?.controller.signal)).hash; }
+        if (activeGroup()?.id === group.id) { setIndex(candidate); setBaseHash(savedHash); }
+        return;
+      } catch (error) {
+        if (session && apiErrorStatus(error) === 409 && current) current.committing = false;
+        if (apiErrorStatus(error) !== 409 || attempt === 2) { handleRemoteFatalError(error, group); throw error; }
+        checkAbort(current?.controller.signal);
+        const remote = await fetchIndex(group, current?.controller.signal);
+        candidate = mergeIndexes(await decryptIndex(group.vaultCryptoKey, remote.blob), candidate);
+        candidateHash = remote.hash;
       }
-    }
-
-    try {
-      const remote = await fetchIndex(group);
-      const remoteIndex = await decryptIndex(group.vaultCryptoKey, remote.blob);
-      const merged = mergeIndexes(remoteIndex, next);
-      const mergedBlob = await encryptIndex(group.vaultCryptoKey, merged);
-      const saved = await saveIndex(group, remote.hash, mergedBlob, clientId);
-      setIndex(merged);
-      setBaseHash(saved.hash);
-    } catch (err) {
-      handleRemoteFatalError(err, group);
-      throw err;
     }
   }
 
@@ -997,89 +1043,59 @@ export default function App() {
     if (!Number.isFinite(configured) || configured <= 0) {
       return defaultChunkPlainBytes;
     }
-    return Math.max(1, Math.min(Math.floor(configured), maxClientPlainBytes));
+    const maximum = runtimeConfig().maxBlobBytes ?? defaultMaxBlobBytes;
+    return Math.max(1, Math.min(Math.floor(configured), Math.max(1,maximum - 32), maxClientPlainBytes));
   }
 
   async function uploadEncryptedInput(group: ActiveGroup, input: PlainClipInput, contentHash: string): Promise<UploadedEncryptedInput> {
+    beginTransferTask();
+    const current = task!;
+    const signal = current.controller.signal;
     const chunkSize = normalizedChunkSize();
-    if (input.size <= chunkSize) {
-      const plain = await readPlainInput(input);
-      const encrypted = await encryptBytes(group.vaultCryptoKey, plain);
-      startTransfer(encrypted.byteLength);
-      setOperationLabel('上传中');
-      const uploaded = await guardRemoteOperation(group, () => uploadBlob(group, encrypted, (progress) => updateTransfer(progress.loaded, progress.total ?? encrypted.byteLength)));
-      updateTransfer(encrypted.byteLength, encrypted.byteLength);
-      rememberPlainBytes(group.id, uploaded.clipId, plain);
-      return {
-        id: uploaded.clipId,
-        blobId: uploaded.clipId,
-        encryptedSize: encrypted.byteLength,
-        encryption: 'aes-gcm-v1'
-      };
-    }
-
+    const chunkCount = Math.max(1, Math.ceil(input.size / chunkSize));
+    const single = chunkCount === 1;
     const cacheKey = encryptedCacheKey(group.id, contentHash, input.size, chunkSize);
-    const chunkCount = Math.ceil(input.size / chunkSize);
-    const cached = await readEncryptedClipCache(cacheKey);
+    const cached = single ? null : await readEncryptedClipCache(cacheKey);
+    checkAbort(signal);
     const chunkSetId = cached?.chunkCount === chunkCount ? cached.chunkSetId : randomCacheToken();
-    await createEncryptedClipCache({
-      key: cacheKey,
-      groupId: group.id,
-      contentHash,
-      size: input.size,
-      chunkSize,
-      chunkSetId,
-      chunkCount
-    });
-    const uploadedBlobIds: string[] = [];
-    const chunkProgress = new Map<number, number>();
-    const transferTotal = input.size + chunkCount * 32;
-    let chunks: ClipChunk[];
-    try {
-      chunks = await runOrderedChunkPipeline(
-        chunkCount,
-        chunkCryptoConcurrency(),
-        async (index) => prepareEncryptedChunk(group, input, cacheKey, chunkSetId, chunkSize, index),
-        async (cachedChunk) => {
-          if (!transfer()) {
-            startTransfer(transferTotal);
-            setOperationLabel('上传中');
-          }
-          const uploaded = await guardRemoteOperation(group, () => uploadBlob(group, cachedChunk.encrypted, (progress) => {
-            chunkProgress.set(cachedChunk.index, progress.loaded);
-            updateTransfer([...chunkProgress.values()].reduce((sum, value) => sum + value, 0), transferTotal);
-          }));
-          chunkProgress.set(cachedChunk.index, cachedChunk.encrypted.byteLength);
-          updateTransfer([...chunkProgress.values()].reduce((sum, value) => sum + value, 0), transferTotal);
-          uploadedBlobIds.push(uploaded.clipId);
-          return {
-            blobId: uploaded.clipId,
-            size: cachedChunk.plainSize,
-            encryptedSize: cachedChunk.encryptedSize
-          };
-        }
-      );
-    } catch (error) {
-      await Promise.allSettled(uploadedBlobIds.map((blobId) => deleteBlob(group, blobId)));
-      throw error;
-    }
-    const encryptedSize = chunks.reduce((sum, chunk) => sum + chunk.encryptedSize, 0);
+    if (!single) await createEncryptedClipCache({ key: cacheKey, groupId: group.id, contentHash, size: input.size, chunkSize, chunkSetId, chunkCount });
+    const sizes = Array.from({ length: chunkCount }, (_, index) => Math.min(chunkSize, input.size - index * chunkSize) + 32);
+    const sessionId = randomCacheToken();
+    current.session = sessionId;
+    const policy = transferPolicy();
+    let retries = 0;
+    const context = { network: policy.network, onRetry: (waiting: boolean) => {
+      retries += waiting ? 1 : -1;
+      if (task === current && !signal.aborted) setOperationLabel(retries ? '等待重试' : '上传中');
+    } };
+    const session = await retryChunk(() => createTransfer(group, sessionId, sizes, signal), signal, context);
+    const total = sizes.reduce((a,b) => a+b, 0);
+    const progress = new Map<number, number>();
+    const report = () => updateTransfer([...progress.values()].reduce((a,b) => a+b,0), total, current.id);
+    startTransfer(total); setOperationLabel('上传中');
+    const capacity = Math.max(1, Math.min(policy.network + policy.prepare, Math.floor(policy.budget / ((chunkSize + 32) * 3))));
+    const chunks = await runOrderedChunkPipeline(chunkCount, policy.prepare, async (index) => {
+      checkAbort(signal);
+      if (!single) return prepareEncryptedChunk(group, input, cacheKey, chunkSetId, chunkSize, index, current);
+      const plain = await readPlainInput(input);
+      checkAbort(signal);
+      const encrypted = await encryptBytes(group.vaultCryptoKey, plain);
+      checkAbort(signal);
+      return { index, chunkSetId, plainSize: plain.byteLength, encryptedSize: encrypted.byteLength, encrypted };
+    }, async (chunk) => {
+      const uploaded = await retryChunk(() => uploadTransferChunk(group, sessionId, chunk.index, chunk.encrypted,
+        (value) => { if (signal.aborted) return; progress.set(chunk.index,value.loaded); report(); }, signal), signal, context,
+        () => { progress.delete(chunk.index); report(); });
+      if (uploaded.clipId !== session.chunks[chunk.index].blobId) throw new Error('上传分片编号不匹配');
+      progress.set(chunk.index,chunk.encryptedSize); report();
+      return { blobId: uploaded.clipId, size: chunk.plainSize, encryptedSize: chunk.encryptedSize };
+    }, { ordered: false, consumeConcurrency: policy.network, capacity, signal, networkConcurrency: () => context.network });
+    checkAbort(signal);
     const first = chunks[0];
-    if (!first) {
-      throw new Error('分片上传没有生成任何内容。');
-    }
-    if (input.source.bytes) {
-      rememberPlainBytes(group.id, first.blobId, input.source.bytes);
-    }
-    return {
-      id: first.blobId,
-      blobId: first.blobId,
-      encryptedSize,
-      encryption: chunkedEncryption,
-      chunkSetId,
-      chunkSize,
-      chunks
-    };
+    if (input.source.bytes) rememberPlainBytes(group.id, first.blobId, input.source.bytes);
+    return { id: first.blobId, blobId: first.blobId, encryptedSize: total, transferId: sessionId,
+      encryption: single ? 'aes-gcm-v1' : chunkedEncryption,
+      ...(single ? {} : { chunkSetId, chunkSize, chunks }) };
   }
 
   async function prepareEncryptedChunk(
@@ -1088,23 +1104,30 @@ export default function App() {
     cacheKey: string,
     chunkSetId: string,
     chunkSize: number,
-    index: number
+    index: number,
+    current: { id: string; controller: AbortController }
   ): Promise<CachedEncryptedChunk> {
+    checkAbort(current.controller.signal);
     const offset = index * chunkSize;
     const size = Math.min(chunkSize, input.size - offset);
     const cached = await readEncryptedClipCacheChunk(cacheKey, index);
+    checkAbort(current.controller.signal);
     if (
       cached &&
       cached.index === index &&
       cached.chunkSetId === chunkSetId &&
       cached.plainSize === size &&
-      cached.encryptedSize === cached.encrypted.byteLength
+      cached.encryptedSize === cached.encrypted.byteLength && cached.encryptedSize === size + 32
     ) {
-      return cached;
+      try {
+        const verified = await decryptChunkBytesFast(group.vaultCryptoKey, cached.encrypted, chunkAAD(chunkSetId, index, size), { signal: current.controller.signal, taskId: current.id });
+        if (verified.byteLength === size) return cached;
+      } catch (error) { if (isAbortError(error)) throw error; }
     }
     const plain = await readPlainInputChunk(input, offset, size);
+    checkAbort(current.controller.signal);
     const plainSize = plain.byteLength;
-    const encrypted = await encryptChunkBytesFast(group.vaultCryptoKey, plain, chunkAAD(chunkSetId, index, plainSize), { transfer: true });
+    const encrypted = await encryptChunkBytesFast(group.vaultCryptoKey, plain, chunkAAD(chunkSetId, index, plainSize), { transfer: true, signal: current.controller.signal, taskId: current.id });
     const prepared = {
       index,
       chunkSetId,
@@ -1112,11 +1135,13 @@ export default function App() {
       encryptedSize: encrypted.byteLength,
       encrypted
     };
+    checkAbort(current.controller.signal);
     await writeEncryptedClipCacheChunk(cacheKey, prepared);
     return prepared;
   }
 
   async function saveOrPromoteClip(input: PlainClipInput): Promise<SaveOutcome> {
+    beginTransferTask();
     setTransfer(null);
     transferSamples = [];
     const group = requireGroup();
@@ -1124,9 +1149,11 @@ export default function App() {
       throw new Error(`单条内容不能超过 ${formatSize(maxClientPlainBytes)}，请拆成更小的内容后再保存。`);
     }
     if (!input.contentHash && input.size >= 1024 * 1024) setOperationLabel('准备文件并校验摘要');
-    const contentHash = input.contentHash || (await sha256Input(input));
+    const contentHash = input.contentHash || (await sha256Input(input, taskSignal(), task?.id));
     if (input.size >= 1024 * 1024) setOperationLabel('准备上传文件');
+    checkAbort(taskSignal());
     const duplicate = await findDuplicateClip(input, contentHash);
+    checkAbort(taskSignal());
     if (duplicate) {
       return promoteDuplicateClip(duplicate, contentHash, group);
     }
@@ -1156,7 +1183,7 @@ export default function App() {
       ...index(),
       updatedAt: now,
       clips: [clip, ...index().clips]
-    }, group);
+    }, group, baseHash(), saved.transferId);
     return { clip, contentHash, mode: 'created' };
   }
 
@@ -1179,7 +1206,8 @@ export default function App() {
         if ((await clipPlainHash(clip)) === contentHash) {
           return clip;
         }
-      } catch {
+      } catch (error) {
+        if (isAbortError(error)) throw error;
         // Ignore unreadable legacy candidates; the normal upload path still works.
       }
     }
@@ -1227,14 +1255,26 @@ export default function App() {
 
   async function copyClip(clip: ClipEntry) {
     await run(async () => {
+      beginTransferTask();
+      const current = task;
       const nav = requireClipboardAccess();
-      if (clip.kind === 'text') {
-        await writeTextClipToClipboard(nav, async () => textDecoder.decode(await plainBytes(clip)));
-        return;
+      try {
+        if (clip.kind === 'text') {
+          await writeTextClipToClipboard(nav, async () => textDecoder.decode(await plainBytes(clip)));
+          recordClipboardOutcome('text'); return;
+        }
+        const ready = preparedImages()[clip.id];
+        if (ready) await writePNGToClipboard(nav, ready);
+        else await writeBinaryClipToClipboard(nav, clip, () => plainBytes(clip), { signal: taskSignal(), onPrepared: (png) => rememberPreparedImage(clip.id, png, current) });
+        forgetPreparedImage(clip.id);
+        return '已复制图片';
+      } catch (error) {
+        if (apiErrorStatus(error) === undefined && error instanceof Error && error.name === 'NotSupportedError') {
+          setCopyCapabilities((caps) => ({ ...caps, [clip.kind]: 'unsupported' })); forgetPreparedImage(clip.id);
+        }
+        if (clip.kind === 'text') recordClipboardOutcome('text', error);
+        throw error;
       }
-      const mode = await writeBinaryClipToClipboard(nav, clip, () => plainBytes(clip));
-      if (mode === 'app-only') return '已复制，可在本应用内直接粘贴剪贴板';
-      if (mode === 'native') return '已复制；浏览器未保留应用内精确回粘数据';
     }, '已复制', '复制中');
   }
 
@@ -1479,9 +1519,22 @@ export default function App() {
   }
 
   async function downloadClip(clip: ClipEntry) {
+    // Invoke the picker during the click, before starting any asynchronous preparation.
+    let pending: ReturnType<typeof pickSaveFile>;
+    try { pending = pickSaveFile(clip); } catch (error) { showToast(displayError(error), 'error'); return; }
     await run(async () => {
+      beginTransferTask();
+      const current = task!;
+      const handle = await pending;
+      checkAbort(current.controller.signal);
       setOperationLabel('下载中');
-      downloadPlain(clip, await plainBytes(clip, true));
+      const blob = await saveDecryptedClip(requireGroup(), clip, handle, { signal: current.controller.signal, taskId: current.id,
+        progress: (progress) => updateTransfer(progress.loaded, progress.total, current.id),
+        onRetry: (waiting) => { if (task === current && !current.controller.signal.aborted) setOperationLabel(waiting ? '等待重试' : '下载中'); } });
+      if (blob) {
+        const cleanup = downloadPlain(clip, blob, () => pendingDownloadCleanups.delete(cleanup));
+        pendingDownloadCleanups.add(cleanup);
+      }
     }, '已下载', '准备下载');
   }
 
@@ -1490,26 +1543,31 @@ export default function App() {
       return;
     }
     await run(async () => {
+      beginTransferTask();
       await ensurePreviewUrl(clip);
     }, '已解密预览');
   }
 
   async function toggleTextExpansion(clip: ClipEntry) {
-    if (clip.kind !== 'text') {
-      return;
-    }
-    const current = expandedText()[clip.id];
-    if (current?.text || current?.loading || current?.error) {
-      clearExpandedText(clip.id);
-      return;
-    }
-    setExpandedText((items) => ({ ...items, [clip.id]: { loading: true } }));
-    try {
-      const text = textDecoder.decode(await plainBytes(clip));
-      setExpandedText((items) => ({ ...items, [clip.id]: { text } }));
-    } catch (err) {
-      setExpandedText((items) => ({ ...items, [clip.id]: { error: displayError(err) } }));
-    }
+    if (clip.kind !== 'text') return;
+    if (expandedText()[clip.id]) { clearExpandedText(clip.id); return; }
+    const groupID = activeGroup()?.id;
+    await run(async () => {
+      beginTransferTask();
+      setExpandedText((items) => ({ ...items, [clip.id]: { loading: true } }));
+      try {
+        const text = textDecoder.decode(await plainBytes(clip));
+        checkAbort(taskSignal());
+        if (activeGroup()?.id === groupID) setExpandedText((items) => ({ ...items, [clip.id]: { text } }));
+      } catch (error) {
+        if (activeGroup()?.id === groupID) {
+          if (isAbortError(error)) clearExpandedText(clip.id);
+          else setExpandedText((items) => ({ ...items, [clip.id]: { error: displayError(error) } }));
+        }
+        throw error;
+      }
+      return false;
+    }, '', '解密中');
   }
 
   async function openPreviewModal(clip: ClipEntry) {
@@ -1518,6 +1576,7 @@ export default function App() {
     }
     rememberModalOpener();
     await run(async () => {
+      beginTransferTask();
       await ensurePreviewUrl(clip);
       setPreviewModalClipId(clip.id);
     }, previewUrls()[clip.id] ? '已打开大图' : '已解密预览');
@@ -1555,35 +1614,20 @@ export default function App() {
 
   async function plainBytes(clip: ClipEntry, showTransfer = false): Promise<Uint8Array> {
     const group = requireGroup();
+    const current = task;
+    const signal = current?.controller.signal;
+    checkAbort(signal);
     const cached = recallPlainBytes(group.id, clip);
     if (cached) {
-      return cached;
+      if (cached.byteLength !== clip.size || (clip.contentHash && await sha256Base64Url(cached) !== clip.contentHash)) throw new Error('文件摘要不匹配');
+      checkAbort(signal); return cached;
     }
-    let plain: Uint8Array;
-    if (isChunkedClip(clip)) {
-      const chunkProgress = new Map<number, number>();
-      const declaredTotal = clip.chunks.reduce((sum, chunk) => sum + chunk.encryptedSize, 0);
-      const encryptedTotal = declaredTotal > 0 ? declaredTotal : undefined;
-      if (showTransfer) startTransfer(encryptedTotal);
-      const chunks = await mapConcurrent(clip.chunks, chunkCryptoConcurrency(), async (chunk, index) => {
-        const envelope = await guardRemoteOperation(group, () => downloadBlob(group, chunk.blobId, showTransfer ? (progress) => {
-          chunkProgress.set(index, progress.loaded);
-          updateTransfer([...chunkProgress.values()].reduce((sum, value) => sum + value, 0), encryptedTotal);
-        } : undefined));
-        return decryptChunkBytesFast(group.vaultCryptoKey, envelope, chunkAAD(clip.chunkSetId, index, chunk.size), { transfer: true });
-      });
-      const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
-      plain = concatBytes(chunks, total);
-    } else {
-      const encryptedTotal = clip.encryptedSize > 0 ? clip.encryptedSize : undefined;
-      if (showTransfer) startTransfer(encryptedTotal);
-      plain = await decryptBytes(group.vaultCryptoKey, await guardRemoteOperation(group, () => downloadBlob(
-        group,
-        clip.blobId,
-        showTransfer ? (progress) => updateTransfer(progress.loaded, progress.total ?? encryptedTotal) : undefined
-      )));
-    }
-    rememberPlainBytes(group.id, clip.id, plain);
+    const parts: Uint8Array[] = [];
+    await downloadDecryptedClip(group, clip, async (bytes) => { parts.push(bytes); }, { signal, taskId: current?.id,
+      progress: showTransfer ? (progress) => updateTransfer(progress.loaded, progress.total, current?.id) : undefined });
+    checkAbort(signal);
+    const plain = concatBytes(parts, clip.size);
+    if (activeGroup()?.id === group.id) rememberPlainBytes(group.id, clip.id, plain);
     return plain;
   }
 
@@ -1749,17 +1793,48 @@ export default function App() {
   }
 
   async function run(action: () => Promise<string | false | void>, ok: string, label = '处理中') {
-    setBusy(true);
-    setOperationLabel(label);
+    if (busy()) return;
+    const current = { id: randomCacheToken(), controller: new AbortController(), group: activeGroup(), session: undefined as string | undefined, committing: false };
+    task = current;
+    taskFinished = new Promise<void>((resolve) => { finishTask = resolve; });
+    setBusy(true); setCancelling(false); setCancellable(false); setOperationLabel(label);
     try {
       const result = await action();
-      if (result !== false) showToast(result || ok, 'success');
-    } catch (err) {
-      showToast(displayOperationError(err), 'error');
+      if (task === current && result !== false) showToast(result || ok, 'success');
+    } catch (error) {
+      if (current.session && current.group) {
+        setOperationLabel(current.controller.signal.aborted ? '正在中止' : '清理中');
+        const cleanupController = new AbortController();
+        const timeout = setTimeout(() => cleanupController.abort(), 10000);
+        try {
+          const session = await cancelTransfer(current.group, current.session, cleanupController.signal);
+          if (session.state === 'committed') {
+            current.session = undefined;
+            current.committing = false;
+            if (activeGroup()?.id === current.group.id) {
+              try {
+                const response = await fetchIndex(current.group, cleanupController.signal);
+                const savedIndex = await decryptIndex(current.group.vaultCryptoKey, response.blob);
+                if (task === current && activeGroup()?.id === current.group.id) {
+                  setIndex(savedIndex);
+                  setBaseHash(response.hash);
+                }
+              } catch (refreshError) {
+                if (task === current) showToast(displayOperationError(refreshError), 'error');
+              }
+            }
+            if (task === current) showToast('已保存', 'success');
+            return;
+          }
+          if (session.state === 'committing') showToast('提交结果待确认', 'info');
+          else if (session.cleanupPending || session.state !== 'cancelled') showToast('远端清理待完成', 'info');
+        } catch (cleanupError) { if (apiErrorStatus(cleanupError) !== 404) showToast(current.committing ? '提交结果待确认' : '远端清理待完成', 'info'); }
+        finally { clearTimeout(timeout); }
+      }
+      if (task === current) showToast(isAbortError(error) || current.controller.signal.aborted ? '已中止' : displayOperationError(error), isAbortError(error) ? 'info' : 'error');
     } finally {
-      setBusy(false);
-      setOperationLabel('');
-      setTransfer(null);
+      finishTask?.(); finishTask = undefined;
+      if (task === current) { task = null; setBusy(false); setCancellable(false); setCancelling(false); setOperationLabel(''); setTransfer(null); }
     }
   }
 
@@ -1849,7 +1924,7 @@ export default function App() {
           <h1><ClipboardIcon aria-hidden="true" size={24} />OpenList Clipboard</h1>
           <Show when={unlocked()}>
             <div class="current-group">
-              <select class="group-select" value={activeGroup()?.id || ''} disabled={busy()} aria-label="选择剪贴板" onChange={(event) => void switchGroup(event.currentTarget.value)}>
+              <select class="group-select" value={activeGroup()?.id || ''} disabled={busy() && !cancellable()} aria-label="选择剪贴板" onChange={(event) => void switchGroup(event.currentTarget.value)}>
                 <For each={groups()}>{(group) => <option value={group.id}>{group.name}</option>}</For>
               </select>
               <span class="live-status"><span class={`live-indicator ${liveState()}`} />{liveStateLabel(liveState())}</span>
@@ -1869,6 +1944,7 @@ export default function App() {
         <Show when={busy()}>
           <div class="busy-indicator" role="status">
             <span><Loader2 aria-hidden="true" class="spin" size={18} />{operationLabel() || '处理中'}</span>
+            <Show when={cancellable()}><button class="icon-button" title="中止" disabled={cancelling()} onClick={cancelTask}><X aria-hidden="true" size={17} />{cancelling() ? '正在中止' : '中止'}</button></Show>
             <Show when={transfer()}>{(progress) => (
               <div class="transfer-status">
                 <Show when={progress().total !== undefined}>
@@ -1890,7 +1966,7 @@ export default function App() {
           <div class="toolbar-actions" role="group" aria-label="密钥">
             <button class="icon-button" title="复制密钥" disabled={busy()} onClick={() => void copyInviteKey()}><Copy aria-hidden="true" size={17} />复制密钥</button>
             <button class="icon-button" title="密钥二维码" disabled={busy()} onClick={() => void showInviteCodeQR()}><QrCode aria-hidden="true" size={17} />密钥二维码</button>
-            <button class="icon-button" title="增加密钥" disabled={busy()} onClick={leaveGroup}><Plus aria-hidden="true" size={18} />增加密钥</button>
+            <button class="icon-button" title="增加密钥" disabled={busy() && !cancellable()} onClick={leaveGroup}><Plus aria-hidden="true" size={18} />增加密钥</button>
             <button class="icon-button danger" title="忘记密钥" disabled={busy()} onClick={removeActiveGroup}><Trash2 aria-hidden="true" size={17} />忘记密钥</button>
           </div>
         </Show>
@@ -2033,7 +2109,7 @@ export default function App() {
                     </div>
                     <Show when={clip.kind === 'text'}>
                       <Show when={!textPreviewState()[clip.id]?.text}>
-                        <p class="text-preview">{clip.preview || '文本'}</p>
+                        <p class="text-preview"><LinkedText text={clip.preview || '文本'} complete={isCompleteTextPreview(clip)} /></p>
                       </Show>
                       <Show when={textPreviewState()[clip.id]?.loading}>
                         <div class="text-expanded-state">
@@ -2045,12 +2121,7 @@ export default function App() {
                         <div class="text-expanded-state error">{textPreviewState()[clip.id]?.error}</div>
                       </Show>
                       <Show when={textPreviewState()[clip.id]?.text}>
-                        <pre class="text-expanded">{textPreviewState()[clip.id]?.text}</pre>
-                      </Show>
-                      <Show when={isCompleteTextPreview(clip) && singleHttpUrl(clip.preview)}>
-                        <a class="icon-button open-link" href={singleHttpUrl(clip.preview)!} target="_blank" rel="noopener noreferrer">
-                          <ExternalLink aria-hidden="true" size={17} />打开
-                        </a>
+                        <pre class="text-expanded"><LinkedText text={textPreviewState()[clip.id]?.text || ''} /></pre>
                       </Show>
                     </Show>
                     <Show when={clip.kind === 'image' && previewUrls()[clip.id]}>
@@ -2060,9 +2131,11 @@ export default function App() {
                     </Show>
                   </div>
                   <div class="clip-actions">
-                    <button class="icon-button" title="复制" disabled={busy()} onClick={() => void copyClip(clip)}>
-                      <Copy aria-hidden="true" size={17} />复制
-                    </button>
+                    <Show when={clip.kind !== 'file' && copyCapabilities()[clip.kind] !== 'unsupported'}>
+                      <button class="icon-button" title={preparedImages()[clip.id] ? '再次复制' : imageCopyLabel(clip)} disabled={busy()} onClick={() => void copyClip(clip)}>
+                        <Copy aria-hidden="true" size={17} />{preparedImages()[clip.id] ? '再次复制' : imageCopyLabel(clip)}
+                      </button>
+                    </Show>
                     <Show when={clip.kind === 'image'}>
                       <Show
                         when={previewUrls()[clip.id]}
@@ -2227,15 +2300,15 @@ async function readPlainInputChunk(input: PlainClipInput, offset: number, size: 
   }
 }
 
-async function sha256Input(input: PlainClipInput): Promise<string> {
+async function sha256Input(input: PlainClipInput, signal?: AbortSignal, taskId?: string): Promise<string> {
   if (input.source.bytes) {
-    return sha256Base64Url(input.source.bytes);
+    return bytesToBase64Url(await sha256BlobFast(new Blob([bytesToArrayBuffer(input.source.bytes)]), signal, taskId));
   }
   const file = input.source.file;
   if (!file) {
     throw new Error('没有可读取的内容。');
   }
-  return bytesToBase64Url(await sha256BlobFast(file));
+  return bytesToBase64Url(await sha256BlobFast(file, signal, taskId));
 }
 
 function isChunkedClip(clip: ClipEntry): clip is ClipEntry & { chunkSetId: string; chunks: ClipChunk[] } {
@@ -2254,30 +2327,6 @@ function concatBytes(chunks: Uint8Array[], total: number): Uint8Array {
     offset += chunk.byteLength;
   }
   return out;
-}
-
-async function mapConcurrent<T, R>(items: T[], concurrency: number, mapper: (item: T, index: number) => Promise<R>): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let next = 0;
-  const workerCount = Math.max(1, Math.min(Math.floor(concurrency), items.length));
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      for (;;) {
-        const index = next;
-        next += 1;
-        if (index >= items.length) {
-          return;
-        }
-        results[index] = await mapper(items[index], index);
-      }
-    })
-  );
-  return results;
-}
-
-function chunkCryptoConcurrency() {
-  const cores = typeof navigator === 'undefined' ? 2 : navigator.hardwareConcurrency || 2;
-  return Math.max(1, Math.min(maxChunkCryptoConcurrency, cores - 1 || 1));
 }
 
 function randomCacheToken(): string {
@@ -2492,13 +2541,17 @@ function displayError(err: unknown) {
   return message;
 }
 
-function downloadPlain(clip: ClipEntry, bytes: Uint8Array) {
-  const url = URL.createObjectURL(new Blob([bytesToArrayBuffer(bytes)], { type: clip.mime || 'application/octet-stream' }));
+function downloadPlain(clip: ClipEntry, bytes: Blob | Uint8Array, onReleased: () => void): () => void {
+  const url = URL.createObjectURL(bytes instanceof Blob ? bytes : new Blob([bytesToArrayBuffer(bytes)], { type: clip.mime || 'application/octet-stream' }));
   const anchor = document.createElement('a');
   anchor.href = url;
   anchor.download = clip.name || `${clip.id}.bin`;
+  document.body.append(anchor);
   anchor.click();
-  URL.revokeObjectURL(url);
+  anchor.remove();
+  const release = () => { clearTimeout(timer); URL.revokeObjectURL(url); onReleased(); };
+  const timer = setTimeout(release, 60000);
+  return release;
 }
 
 function nextAnimationFrame(): Promise<void> {
@@ -2517,15 +2570,10 @@ function formatSize(size: number) {
   return `${(size / 1024 / 1024).toFixed(1)} MB`;
 }
 
-function singleHttpUrl(text: string): string | null {
-  const value = text.trim();
-  if (!/^https?:\/\/\S+$/i.test(value)) return null;
-  try {
-    const url = new URL(value);
-    return url.protocol === 'http:' || url.protocol === 'https:' ? value : null;
-  } catch {
-    return null;
-  }
+function LinkedText(props: { text: string; complete?: boolean }) {
+  return <For each={textLinks(props.text, props.complete !== false)}>{(part) =>
+    <Show when={part.href} fallback={part.text}><a href={part.href} target="_blank" rel="noopener noreferrer">{part.text}</a></Show>
+  }</For>;
 }
 
 function formatTime(time: number) {

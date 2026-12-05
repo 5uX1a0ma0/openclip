@@ -50,7 +50,10 @@ func main() {
 	}
 	cancel()
 
+	lifecycleCtx, stopMaintenance := context.WithCancel(context.Background())
+	defer stopMaintenance()
 	router := server.New(server.Config{
+		Context:           lifecycleCtx,
 		AllowedOrigin:     cfg.AllowedOrigin,
 		CreatePassword:    cfg.CreatePassword,
 		MaxBlobBytes:      cfg.MaxBlobBytes,
@@ -80,6 +83,7 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
+	stopMaintenance()
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()

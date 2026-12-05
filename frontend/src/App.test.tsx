@@ -2,9 +2,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'solid-js/web';
 import App from './App';
-import { ApiError, downloadBlob, fetchIndex, joinRemoteGroup, openIndexEvents, saveIndex, uploadBlob } from './api';
+import { ApiError, downloadBlob, fetchIndex, joinRemoteGroup, openIndexEvents, saveIndex, uploadTransferChunk, createTransfer, commitTransfer, cancelTransfer, getTransfer } from './api';
 import { bytesToBase64Url, decryptIndex, encryptBytes, encryptIndex } from './crypto';
 import { loadSavedGroups, saveActiveGroupId, saveSavedGroups } from './groups';
+import { sha256BlobFast } from './sha256_worker_client';
 import type { ClipEntry, SavedGroup } from './types';
 
 const fixture = vi.hoisted(() => ({
@@ -44,8 +45,13 @@ vi.mock('./api', async (load) => ({
   ...await load<typeof import('./api')>(),
   fetchRuntimeConfig: vi.fn(async () => ({ chunkPlainBytes: 1024, maxBlobBytes: 4096, webPushEnabled: false, vapidPublicKey: '' })),
   fetchIndex: vi.fn(async () => ({ hash: String(fixture.revision), blob: '' })),
-  uploadBlob: vi.fn(async () => ({ clipId: `clip-${Math.random()}` })),
+  createTransfer: vi.fn(async (_group, id, sizes) => ({ id, state: 'uploading', chunks: sizes.map((size: number, index: number) => ({ blobId: `upload-${index}`, size, complete: false })) })),
+  uploadTransferChunk: vi.fn(async (_group, _id, index) => ({ clipId: `upload-${index}` })),
+  commitTransfer: vi.fn(async () => ({ state: 'committed', targetHash: String(++fixture.revision) })),
+  cancelTransfer: vi.fn(async () => ({ state: 'cancelled' })),
+  getTransfer: vi.fn(async () => ({ state: 'uploading' })),
   downloadBlob: vi.fn(),
+  deleteBlob: vi.fn(async () => {}),
   saveIndex: vi.fn(async () => ({ hash: String(++fixture.revision) })),
   joinRemoteGroup: vi.fn(async () => ({ name: fixture.group.name })),
   openIndexEvents: vi.fn((_group, onIndex, onState) => {
@@ -69,6 +75,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   for (const method of Object.values(clipboard)) method.mockReset();
   fixture.revision = 1;
+  vi.mocked(decryptIndex).mockReset().mockResolvedValue({version:1,clips:[],deleted:[],updatedAt:1});
   vi.mocked(downloadBlob).mockReset();
   localStorage.clear();
   saveSavedGroups([fixture.group]);
@@ -162,14 +169,14 @@ describe('text links', () => {
     const source = '看看 https://example.com/?id=2&utm_source=feed#p';
     setDraft(source);
     button('发送').click();
-    await vi.waitFor(() => expect(uploadBlob).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(uploadTransferChunk).toHaveBeenCalledOnce());
     expect(lastUploaded()).toBe(source);
     expect(document.body.textContent).not.toContain('净化复制');
     expect(document.body.textContent).not.toContain('上传前清理链接');
     expect(localStorage.getItem('openlist-clipboard.clean-before-upload.v1')).toBeNull();
   });
 
-  it('shows Open only for one complete HTTP or HTTPS URL', async () => {
+  it('renders every HTTP link inside the original text', async () => {
     const values = ['  https://example.com/path?q=1  ', 'hello https://example.com', 'https://a.test https://b.test', 'ftp://example.com'];
     const clips: ClipEntry[] = values.map((value, index) => ({
       id: `text-${index}`, blobId: `text-${index}`, kind: 'text', name: '文本', mime: 'text/plain',
@@ -178,9 +185,10 @@ describe('text links', () => {
     }));
     vi.mocked(decryptIndex).mockResolvedValueOnce({ version: 1, clips, deleted: [], updatedAt: 1 });
     await mount();
-    const links = [...document.querySelectorAll<HTMLAnchorElement>('.open-link')];
-    expect(links).toHaveLength(1);
-    expect(links[0].getAttribute('href')).toBe('https://example.com/path?q=1');
+    const links = [...document.querySelectorAll<HTMLAnchorElement>('.clip-main a')];
+    expect(links).toHaveLength(4);
+    expect(links.map(link => link.getAttribute('href'))).toContain('https://example.com/path?q=1');
+    expect(document.querySelector('.open-link')).toBeNull();
     expect(links[0].target).toBe('_blank');
     expect(links[0].rel).toContain('noopener');
   });
@@ -208,7 +216,7 @@ describe('dialog keyboard behavior', () => {
   });
 
   it('closes the image dialog and restores the opening button', async () => {
-    const clip: ClipEntry = { id: 'image', blobId: 'image', kind: 'image', name: '图片', mime: 'image/png', preview: '图片', size: 1, encryptedSize: 30, createdAt: 1, updatedAt: 1, expiresAt: null, pinned: true };
+    const clip: ClipEntry = { id: 'image', blobId: 'image', kind: 'image', name: '图片', mime: 'image/png', preview: '图片', size: 1, encryptedSize: 1, createdAt: 1, updatedAt: 1, expiresAt: null, pinned: true };
     vi.mocked(decryptIndex).mockResolvedValueOnce({ version: 1, clips: [clip], deleted: [], updatedAt: 1 });
     vi.mocked(downloadBlob).mockResolvedValue(new Uint8Array([1]));
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:test');
@@ -242,5 +250,106 @@ describe('dialog keyboard behavior', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     await vi.waitFor(() => expect(document.activeElement).toBe(opener));
     expect(document.querySelector('.toast-stack')?.textContent).not.toContain('摄像头已打开');
+  });
+});
+
+describe('transfer tasks and clipboard buttons', () => {
+  it('hides file copy and activates the truncated link after expanding complete text', async () => {
+    const text = 'https://a.test then https://b.test/complete';
+    const preview = 'https://a.test then https://b.test/comp';
+    const entries: ClipEntry[] = [
+      { id:'text',blobId:'text',kind:'text',name:'text',mime:'text/plain',preview,size:text.length,encryptedSize:text.length,createdAt:1,updatedAt:1,expiresAt:null,pinned:true },
+      { id:'file',blobId:'file',kind:'file',name:'file.zip',mime:'application/zip',preview:'file',size:1,encryptedSize:1,createdAt:1,updatedAt:1,expiresAt:null,pinned:true }
+    ];
+    vi.mocked(decryptIndex).mockResolvedValueOnce({version:1,updatedAt:1,clips:entries,deleted:[]});
+    vi.mocked(downloadBlob).mockResolvedValue(new TextEncoder().encode(text));
+    await mount();
+    const cards=document.querySelectorAll('.clip-card');
+    const fileCard=[...cards].find(card=>card.textContent?.includes('file.zip'))!;
+    expect(fileCard.querySelector('button[title="复制"]')).toBeNull();
+    expect(document.querySelectorAll('.clip-main a')).toHaveLength(1);
+    button('展开全文').click();
+    await vi.waitFor(()=>expect(document.querySelectorAll('.clip-main a')).toHaveLength(2));
+    expect([...document.querySelectorAll('a')].some(a=>a.getAttribute('href')==='https://b.test/complete')).toBe(true);
+  });
+  it('exposes cancellation during hashing and prevents upload after abort', async () => {
+    let resolve!: (value: Uint8Array) => void;
+    vi.mocked(sha256BlobFast).mockImplementationOnce(()=>new Promise(done=>{resolve=done;}));
+    await mount();
+    const input=document.querySelector<HTMLInputElement>('.composer input[type="file"]')!;
+    Object.defineProperty(input,'files',{configurable:true,value:[new File([new Uint8Array(2048)],'sample.bin')]});
+    input.dispatchEvent(new Event('change',{bubbles:true}));
+    await vi.waitFor(()=>expect(button('中止')).not.toBeNull());
+    button('中止').click();
+    expect(document.querySelector('.busy-indicator')?.textContent).toContain('正在中止');
+    resolve(new Uint8Array(32));
+    await vi.waitFor(()=>expect(document.querySelector('.busy-indicator')).toBeNull());
+    expect(createTransfer).not.toHaveBeenCalled();expect(uploadTransferChunk).not.toHaveBeenCalled();
+  });
+  it('retains a prepared PNG for a fresh click after permission denial', async () => {
+    class Item { static supports(){return true;} types:string[]; constructor(private data:Record<string,Blob|Promise<Blob>>){this.types=Object.keys(data);} async getType(type:string){return this.data[type];} }
+    vi.stubGlobal('ClipboardItem',Item);
+    vi.stubGlobal('createImageBitmap',async()=>({width:1,height:1,close:()=>{}}));
+    vi.stubGlobal('OffscreenCanvas',class {getContext(){return {drawImage:()=>{}};}async convertToBlob(){return new Blob(['png'],{type:'image/png'});}});
+    const clip:ClipEntry={id:'image',blobId:'image',kind:'image',name:'image',mime:'image/png',preview:'image',size:1,encryptedSize:1,createdAt:1,updatedAt:1,expiresAt:null,pinned:true};
+    vi.mocked(decryptIndex).mockResolvedValueOnce({version:1,updatedAt:1,clips:[clip],deleted:[]});
+    vi.mocked(downloadBlob).mockResolvedValue(new Uint8Array([1]));
+    clipboard.write.mockRejectedValueOnce(new DOMException('denied','NotAllowedError')).mockResolvedValue(undefined);
+    await mount();button('复制').click();
+    await vi.waitFor(()=>expect(button('再次复制')?.disabled).toBe(false));
+    button('再次复制').click();
+    await vi.waitFor(()=>expect(button('复制')?.disabled).toBe(false));
+    expect(clipboard.write).toHaveBeenCalledTimes(2);
+    expect(clipboard.write.mock.calls[1][0][0].types).toEqual(['image/png']);
+    expect(downloadBlob).toHaveBeenCalledOnce();
+  });
+});
+
+describe('upload commit confirmation', () => {
+  const send = async () => {
+    await mount();
+    const input=document.querySelector<HTMLTextAreaElement>('#composer-text')!;
+    input.value='commit sample';input.dispatchEvent(new Event('input',{bubbles:true}));button('发送').click();
+    await vi.waitFor(()=>expect(document.querySelector('.busy-indicator')).toBeNull());
+  };
+  it('merges an index conflict up to three attempts', async () => {
+    vi.mocked(commitTransfer).mockRejectedValueOnce(new ApiError(409,'index conflict')).mockRejectedValueOnce(new ApiError(409,'index conflict'));
+    await send();expect(commitTransfer).toHaveBeenCalledTimes(3);expect(fetchIndex).toHaveBeenCalledTimes(3);expect(cancelTransfer).not.toHaveBeenCalled();
+  });
+  it('confirms a lost commit response from session status', async () => {
+    vi.mocked(commitTransfer).mockRejectedValueOnce(new Error('response lost'));
+    vi.mocked(getTransfer).mockResolvedValueOnce({state:'committed',targetHash:'confirmed'} as Awaited<ReturnType<typeof getTransfer>>);
+    await send();expect(getTransfer).toHaveBeenCalledOnce();expect(cancelTransfer).not.toHaveBeenCalled();
+    expect(document.querySelectorAll('.clip-card')).toHaveLength(1);
+  });
+  it('refreshes the saved index when cleanup confirms a commit after status lookup failed', async () => {
+    vi.mocked(commitTransfer).mockRejectedValueOnce(new Error('response lost'));
+    vi.mocked(getTransfer).mockRejectedValueOnce(new Error('status response lost'));
+    vi.mocked(cancelTransfer).mockResolvedValueOnce({state:'committed',targetHash:'confirmed'} as Awaited<ReturnType<typeof cancelTransfer>>);
+    vi.mocked(decryptIndex).mockResolvedValueOnce({version:1,clips:[],deleted:[],updatedAt:1});
+    vi.mocked(decryptIndex).mockImplementationOnce(async () => vi.mocked(encryptIndex).mock.lastCall![1]);
+    await send();
+    expect(fetchIndex).toHaveBeenCalledTimes(2);
+    expect(document.querySelectorAll('.clip-card')).toHaveLength(1);
+    expect(document.querySelector('.toast-stack')?.textContent).toContain('已保存');
+  });
+  it('keeps background expiration cleanup separate from the pending upload session', async () => {
+    let finishUpload!: (value: Awaited<ReturnType<typeof uploadTransferChunk>>) => void;
+    vi.mocked(uploadTransferChunk).mockImplementationOnce(() => new Promise(resolve => {finishUpload=resolve;}));
+    await mount();
+    const input=document.querySelector<HTMLTextAreaElement>('#composer-text')!;
+    input.value='pending upload';input.dispatchEvent(new Event('input',{bubbles:true}));button('发送').click();
+    await vi.waitFor(()=>expect(uploadTransferChunk).toHaveBeenCalledOnce());
+    const expired:ClipEntry={id:'expired',blobId:'expired',kind:'text',name:'text',mime:'text/plain',preview:'expired',size:7,encryptedSize:39,createdAt:1,updatedAt:1,expiresAt:2,pinned:false};
+    vi.mocked(fetchIndex).mockResolvedValueOnce({hash:'remote-update',blob:''});
+    vi.mocked(decryptIndex).mockResolvedValueOnce({version:1,clips:[expired],deleted:[],updatedAt:1});
+    fixture.event({hash:'remote-update'});
+    try {
+      await vi.waitFor(()=>expect(saveIndex).toHaveBeenCalledOnce());
+      expect(commitTransfer).not.toHaveBeenCalled();
+    } finally {finishUpload({clipId:'upload-0',size:14,hash:''});}
+    await vi.waitFor(()=>expect(document.querySelector('.busy-indicator')).toBeNull());
+    expect(commitTransfer).toHaveBeenCalledOnce();
+    expect(document.querySelectorAll('.clip-card')).toHaveLength(1);
   });
 });
