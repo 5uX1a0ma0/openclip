@@ -6,6 +6,7 @@ import { ApiError, downloadBlob, fetchIndex, joinRemoteGroup, openIndexEvents, s
 import { bytesToBase64Url, decryptIndex, encryptBytes, encryptIndex } from './crypto';
 import { loadSavedGroups, saveActiveGroupId, saveSavedGroups } from './groups';
 import { sha256BlobFast } from './sha256_worker_client';
+import { downloadModeStorageKey } from './file_delivery';
 import type { ClipEntry, SavedGroup } from './types';
 
 const fixture = vi.hoisted(() => ({
@@ -21,7 +22,7 @@ vi.mock('lucide-solid', () => {
     Bell: Icon, Camera: Icon, Clipboard: Icon, Copy: Icon, Download: Icon, ExternalLink: Icon, Eye: Icon,
     EyeOff: Icon, FileIcon: Icon, FileText: Icon, ImageIcon: Icon, Loader2: Icon,
     Maximize2: Icon, Pin: Icon, PinOff: Icon, Plus: Icon, QrCode: Icon, RefreshCw: Icon,
-    Send: Icon, ToggleLeft: Icon, ToggleRight: Icon, Trash2: Icon, Upload: Icon, X: Icon
+    Send: Icon, Share2: Icon, ToggleLeft: Icon, ToggleRight: Icon, Trash2: Icon, Upload: Icon, X: Icon
   };
 });
 
@@ -83,7 +84,12 @@ beforeEach(() => {
   Object.defineProperty(navigator, 'clipboard', { value: clipboard, configurable: true });
   Object.defineProperty(navigator, 'onLine', { value: true, configurable: true });
 });
-afterEach(() => { dispose?.(); document.body.replaceChildren(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => {
+  dispose?.(); document.body.replaceChildren(); vi.restoreAllMocks(); vi.unstubAllGlobals();
+  delete (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker;
+  delete (navigator as unknown as { share?: unknown }).share;
+  delete (navigator as unknown as { canShare?: unknown }).canShare;
+});
 
 describe('saved clipboard navigation', () => {
   it('reopens a saved key after adding a key without deleting local records', async () => {
@@ -302,6 +308,127 @@ describe('transfer tasks and clipboard buttons', () => {
     expect(clipboard.write).toHaveBeenCalledTimes(2);
     expect(clipboard.write.mock.calls[1][0][0].types).toEqual(['image/png']);
     expect(downloadBlob).toHaveBeenCalledOnce();
+  });
+});
+
+describe('browser download and local saving', () => {
+  const bytes = new Uint8Array([0, 255, 3]);
+  const clip: ClipEntry = { id: 'download', blobId: 'download', kind: 'file', name: '原始文件.zip', mime: 'application/zip', preview: '', size: bytes.length, encryptedSize: bytes.length, createdAt: 1, updatedAt: 1, expiresAt: null, pinned: true };
+  let click: ReturnType<typeof vi.spyOn>;
+  let revoke: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    vi.mocked(decryptIndex).mockResolvedValue({ version: 1, clips: [clip], deleted: [], updatedAt: 1 });
+    vi.mocked(downloadBlob).mockResolvedValue(bytes);
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:download');
+    revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  });
+  const picker = (fn = vi.fn()) => {
+    Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: fn });
+    return fn;
+  };
+  const shareAPIs = (supported: boolean) => {
+    const canShare = vi.fn((_data: ShareData) => supported); const share = vi.fn(async (_data: ShareData) => {});
+    Object.defineProperty(navigator, 'canShare', { configurable: true, value: canShare });
+    Object.defineProperty(navigator, 'share', { configurable: true, value: share });
+    return { canShare, share };
+  };
+  const done = () => vi.waitFor(() => expect(document.querySelector('.busy-indicator')).toBeNull());
+
+  it('defaults to browser download without ever invoking an existing rejecting save picker', async () => {
+    const pick = picker(vi.fn().mockRejectedValue(new DOMException('host rejects', 'NotAllowedError')));
+    await mount(); button('下载').click(); await done();
+    expect(pick).not.toHaveBeenCalled(); expect(downloadBlob).toHaveBeenCalledOnce(); expect(click).toHaveBeenCalledOnce();
+    const link = document.querySelector<HTMLAnchorElement>('a[title="再次下载"]')!;
+    expect(link.href).toBe('blob:download'); expect(link.download).toBe(clip.name);
+    const file = vi.mocked(URL.createObjectURL).mock.calls[0][0] as File;
+    expect(file.type).toBe(clip.mime); expect(new Uint8Array(await file.arrayBuffer())).toEqual(bytes);
+    expect(document.querySelector('.toast-stack')?.textContent).toContain('已发起下载');
+    expect(document.querySelector('.toast-stack')?.textContent).not.toContain('已保存');
+    link.click(); expect(downloadBlob).toHaveBeenCalledOnce(); expect(revoke).not.toHaveBeenCalled();
+  });
+  it('persists the selected mode and calls the picker synchronously only for local saving', async () => {
+    const writer = { write: vi.fn(async () => {}), close: vi.fn(async () => {}), abort: vi.fn(async () => {}) };
+    const pick = picker(vi.fn().mockResolvedValue({ createWritable: async () => writer }));
+    await mount(); button('保存到本地').click();
+    expect(localStorage.getItem(downloadModeStorageKey)).toBe('local');
+    button('保存文件').click(); expect(pick).toHaveBeenCalledOnce(); expect(downloadBlob).not.toHaveBeenCalled();
+    await done(); expect(writer.close).toHaveBeenCalledOnce(); expect(writer.abort).not.toHaveBeenCalled(); expect(click).not.toHaveBeenCalled();
+    expect(document.querySelector('.toast-stack')?.textContent).toContain('已保存');
+    dispose(); document.body.replaceChildren(); await mount();
+    expect(button('保存到本地').getAttribute('aria-pressed')).toBe('true');
+    button('浏览器下载').click(); expect(localStorage.getItem(downloadModeStorageKey)).toBe('browser');
+  });
+  it.each(['missing', 'sync', 'rejected', 'cancelled', 'permission'])('offers an explicit browser fallback for a %s picker', async failure => {
+    localStorage.setItem(downloadModeStorageKey, 'local');
+    if (failure !== 'missing') picker(failure === 'sync' ? vi.fn(() => { throw new Error('host failed'); }) : vi.fn().mockRejectedValue(new DOMException('failed', failure === 'cancelled' ? 'AbortError' : failure === 'permission' ? 'NotAllowedError' : 'UnknownError')));
+    await mount(); button('保存文件').click(); await done();
+    expect(downloadBlob).not.toHaveBeenCalled(); expect(click).not.toHaveBeenCalled();
+    if (failure === 'cancelled') {
+      expect(document.querySelector('.delivery-feedback')?.textContent).toContain('取消选择');
+      expect(document.querySelector('.toast-stack')?.textContent).not.toContain('已中止');
+    }
+    if (failure === 'permission') expect(document.querySelector('.delivery-feedback')?.textContent).toContain('保存权限');
+    button('改用浏览器下载').click(); await done();
+    expect(click).toHaveBeenCalledOnce(); expect(document.querySelector('a[title="再次下载"]')).not.toBeNull();
+    expect(localStorage.getItem(downloadModeStorageKey)).toBe('local');
+  });
+  it('offers browser download after a disk failure and never reports a completed save', async () => {
+    localStorage.setItem(downloadModeStorageKey, 'local');
+    const writer = { write: vi.fn().mockRejectedValue(new Error('disk full')), close: vi.fn(), abort: vi.fn(async () => {}) };
+    picker(vi.fn().mockResolvedValue({ createWritable: async () => writer }));
+    await mount(); button('保存文件').click(); await done();
+    expect(writer.abort).toHaveBeenCalledOnce(); expect(writer.close).not.toHaveBeenCalled();
+    expect(document.querySelector('.delivery-feedback')?.textContent).toContain('写入本地文件失败');
+    expect(document.querySelector('.toast-stack')?.textContent).not.toContain('已保存');
+  });
+  it('does not release a download on failed validation or show a save-picker fallback for network errors', async () => {
+    vi.mocked(decryptIndex).mockResolvedValue({ version: 1, clips: [{ ...clip, contentHash: 'A'.repeat(43) }], deleted: [], updatedAt: 1 });
+    await mount(); button('下载').click(); await done();
+    expect(click).not.toHaveBeenCalled(); expect(URL.createObjectURL).not.toHaveBeenCalled();
+    expect(document.querySelector('.toast-stack')?.textContent).toContain('摘要不匹配');
+    expect(button('改用浏览器下载')).toBeNull();
+  });
+  it('aborts a pending picker promptly and ignores a handle granted after cancellation', async () => {
+    localStorage.setItem(downloadModeStorageKey, 'local');
+    let grant!: (handle: unknown) => void;
+    picker(vi.fn(() => new Promise(resolve => { grant = resolve; })));
+    await mount(); button('保存文件').click(); button('中止').click(); await done();
+    const createWritable = vi.fn(); grant({ createWritable }); await Promise.resolve();
+    expect(createWritable).not.toHaveBeenCalled(); expect(downloadBlob).not.toHaveBeenCalled();
+    expect(document.querySelector('.toast-stack')?.textContent).toContain('已中止');
+    expect(button('改用浏览器下载')).toBeNull();
+  });
+  it('aborts a browser transfer without creating a retry link', async () => {
+    vi.mocked(downloadBlob).mockImplementation((_group, _id, _progress, signal) => new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(new DOMException('', 'AbortError')), { once: true })));
+    await mount(); button('下载').click();
+    await vi.waitFor(() => expect(downloadBlob).toHaveBeenCalledOnce());
+    button('中止').click(); await done();
+    expect(click).not.toHaveBeenCalled(); expect(URL.createObjectURL).not.toHaveBeenCalled();
+    expect(document.querySelector('a[download]')).toBeNull();
+  });
+  it('releases retry URLs when leaving a group or cleaning up the page', async () => {
+    await mount(); button('下载').click(); await done();
+    button('增加密钥').click(); expect(revoke).toHaveBeenCalledOnce(); expect(document.querySelector('a[download]')).toBeNull();
+    document.querySelector<HTMLButtonElement>('.saved-group button')!.click();
+    await vi.waitFor(() => expect(button('下载')?.disabled).toBe(false));
+    button('下载').click(); await done(); dispose(); expect(revoke).toHaveBeenCalledTimes(2);
+  });
+  it('prepares an actual File and opens system sharing only on a new click', async () => {
+    const { canShare, share } = shareAPIs(true);
+    await mount(); button('准备分享').click(); await done();
+    expect(share).not.toHaveBeenCalled(); expect(click).not.toHaveBeenCalled();
+    const file = canShare.mock.calls[0][0].files![0];
+    expect(file.name).toBe(clip.name); expect(file.type).toBe(clip.mime);
+    expect(new Uint8Array(await file.arrayBuffer())).toEqual(bytes);
+    button('系统分享').click(); expect(share).toHaveBeenCalledWith({ files: [file] }); await done();
+    expect(document.querySelector('.toast-stack')?.textContent).toContain('已打开系统分享'); expect(downloadBlob).toHaveBeenCalledOnce();
+  });
+  it('hides file sharing when text sharing exists but the actual File is unsupported', async () => {
+    const { share } = shareAPIs(false);
+    await mount(); button('准备分享').click(); await done();
+    expect(share).not.toHaveBeenCalled(); expect(button('系统分享')).toBeNull(); expect(button('准备分享')).toBeNull();
+    expect(document.querySelector('a[title="下载文件"]')).not.toBeNull();
   });
 });
 

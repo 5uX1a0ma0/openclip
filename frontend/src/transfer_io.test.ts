@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, downloadBlob } from './api';
-import { bytesToBase64Url, encryptChunkBytes, generateVaultKey, importVaultKey } from './crypto';
-import { downloadDecryptedClip, retryChunk, saveDecryptedClip, type WritableFile } from './transfer_io';
+import { bytesToBase64Url, encryptBytes, encryptChunkBytes, generateVaultKey, importVaultKey } from './crypto';
+import { downloadDecryptedClip, LocalSaveError, retryChunk, saveDecryptedClip, type WritableFile } from './transfer_io';
 import type { ActiveGroup, ClipEntry } from './types';
 
 vi.mock('./api', async load => ({ ...await load<typeof import('./api')>(), downloadBlob: vi.fn() }));
@@ -51,6 +51,39 @@ describe('authenticated streamed downloads', () => {
     const writer: WritableFile={write:vi.fn(async()=>{controller.abort();}),close:vi.fn(async()=>{}),abort:vi.fn(async()=>{})};
     await expect(saveDecryptedClip(group,clip,{createWritable:async()=>writer},{signal:controller.signal})).rejects.toMatchObject({name:'AbortError'});
     expect(writer.abort).toHaveBeenCalled();expect(writer.close).not.toHaveBeenCalled();
+  });
+  it('preserves an authenticated zero-byte file and its MIME', async () => {
+    const encrypted = await encryptBytes(group.vaultCryptoKey, new Uint8Array());
+    vi.mocked(downloadBlob).mockResolvedValue(encrypted);
+    const empty = { ...clip, encryption: undefined, chunks: undefined, size: 0, encryptedSize: encrypted.length, contentHash: undefined, mime: 'application/zip' };
+    const blob = await saveDecryptedClip(group, empty, undefined);
+    expect(blob?.size).toBe(0); expect(blob?.type).toBe('application/zip');
+  });
+  it.each(['open', 'write', 'close'] as const)('distinguishes %s failures from network and authentication errors', async phase => {
+    vi.mocked(downloadBlob).mockImplementation(async (_group,id) => envelopes[Number(id.slice(1))].slice());
+    const writer = { write: vi.fn(async () => {}), close: vi.fn(async () => {}), abort: vi.fn(async () => {}) };
+    const failure = new DOMException('disk failure', phase === 'open' ? 'NotAllowedError' : 'QuotaExceededError');
+    if (phase !== 'open') writer[phase].mockRejectedValue(failure);
+    const handle = { createWritable: async () => { if (phase === 'open') throw failure; return writer; } };
+    await expect(saveDecryptedClip(group,clip,handle)).rejects.toMatchObject({ name: 'LocalSaveError', phase });
+    if (phase === 'open') expect(downloadBlob).not.toHaveBeenCalled();
+    else expect(writer.abort).toHaveBeenCalledOnce();
+  });
+  it('discards a writer granted after an aborted open and never downloads', async () => {
+    const controller = new AbortController(); let grant!: (writer: WritableFile) => void;
+    const pending = saveDecryptedClip(group,clip,{createWritable: () => new Promise(resolve => { grant = resolve; })},{signal:controller.signal});
+    const checked = expect(pending).rejects.toMatchObject({name:'AbortError'});
+    controller.abort(); await checked;
+    const writer = { write: vi.fn(async () => {}), close: vi.fn(async () => {}), abort: vi.fn(async () => {}) };
+    grant(writer); await Promise.resolve();
+    expect(writer.abort).toHaveBeenCalledOnce(); expect(downloadBlob).not.toHaveBeenCalled(); expect(writer.write).not.toHaveBeenCalled();
+  });
+  it('preserves a network failure and aborts the local transaction', async () => {
+    vi.mocked(downloadBlob).mockRejectedValue(new ApiError(403, 'network denied'));
+    const writer = { write: vi.fn(async () => {}), close: vi.fn(async () => {}), abort: vi.fn(async () => {}) };
+    try { await saveDecryptedClip(group,clip,{createWritable:async()=>writer}); throw new Error('unexpected success'); }
+    catch (error) { expect(error).toBeInstanceOf(ApiError); expect(error).not.toBeInstanceOf(LocalSaveError); }
+    expect(writer.close).not.toHaveBeenCalled(); expect(writer.abort).toHaveBeenCalledOnce();
   });
 });
 describe('fragment retry', () => {

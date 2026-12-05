@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div>
+<script type="module">
+import { render } from 'solid-js/web';
+import App from '/src/App.tsx';
+import '/src/styles.css';
+import { activateGroup, createSavedGroup, saveActiveGroupId, saveSavedGroups } from '/src/groups.ts';
+import { bytesToArrayBuffer, bytesToBase64Url, encryptBytes, encryptChunkBytes, encryptIndex } from '/src/crypto.ts';
+import { imageToPNG, writeBinaryClipToClipboard } from '/src/clipboard.ts';
+
+// Isolated encrypted API fixtures exercise the real App, crypto and download path.
+window.ready = false;
+window.pickerCalls = 0;
+window.blobRequests = 0;
+window.testRequests = [];
+window.showSaveFilePicker = () => { window.pickerCalls++; return Promise.reject(new DOMException('host refuses picker', 'NotAllowedError')); };
+const saved = await createSavedGroup('Browser regression fixture');
+const group = await activateGroup(saved);
+saveSavedGroups([saved]); saveActiveGroupId(saved.id);
+localStorage.removeItem('openlist-clipboard.download-mode.v1');
+const blobs = new Map();
+const clips = [];
+window.fixtureFiles = {};
+for (const [id, name, bytes, chunked] of [
+  ['single', '原始文件.bin', new Uint8Array([0, 255, 3, 7]), false],
+  ['empty', 'empty.zip', new Uint8Array(), false],
+  ['chunked', '分片文件.zip', new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]), true]
+]) {
+  const chunks = [];
+  let encryptedSize = 0;
+  for (let offset = 0; offset < Math.max(1, bytes.length); offset += chunked ? 4 : Math.max(1, bytes.length)) {
+    const plain = bytes.subarray(offset, offset + (chunked ? 4 : bytes.length));
+    const index = chunks.length;
+    const encrypted = chunked ? await encryptChunkBytes(group.vaultCryptoKey, plain, new TextEncoder().encode(`aes-gcm-chunked-v1\n${id}\n${index}\n${plain.length}`)) : await encryptBytes(group.vaultCryptoKey, plain);
+    const blobId = `${id}-${index}`;
+    blobs.set(blobId, encrypted); encryptedSize += encrypted.length;
+    chunks.push({ blobId, size: plain.length, encryptedSize: encrypted.length });
+  }
+  clips.push({ id, blobId: chunks[0].blobId, kind: 'file', name, mime: name.endsWith('.zip') ? 'application/zip' : 'application/octet-stream', preview: '', size: bytes.length, encryptedSize,
+    ...(chunked ? { encryption: 'aes-gcm-chunked-v1', chunkSetId: id, chunkSize: 4, chunks } : {}),
+    contentHash: bytesToBase64Url(new Uint8Array(await crypto.subtle.digest('SHA-256', bytesToArrayBuffer(bytes)))), createdAt: 1, updatedAt: 1, expiresAt: null, pinned: true });
+  window.fixtureFiles[name] = [...bytes];
+}
+const encryptedIndex = await encryptIndex(group.vaultCryptoKey, { version: 1, clips, deleted: [], updatedAt: 1 });
+const originalFetch = window.fetch.bind(window);
+window.fetch = async (input, options = {}) => {
+  const path = new URL(typeof input === 'string' ? input : input.url, location.href).pathname;
+  if (!path.startsWith('/api/')) return originalFetch(input, options);
+  window.testRequests.push(path);
+  if (options.signal?.aborted) throw new DOMException('', 'AbortError');
+  if (path.endsWith('/runtime-config')) return Response.json({ chunkPlainBytes: 4, maxBlobBytes: 4096, webPushEnabled: false, vapidPublicKey: '' });
+  if (path.endsWith('/index')) return Response.json({ hash: 'fixture', blob: encryptedIndex });
+  if (path.endsWith('/events')) return new Response(new ReadableStream({ start(controller) { options.signal?.addEventListener('abort', () => controller.close(), { once: true }); } }), { headers: { 'Content-Type': 'text/event-stream' } });
+  const blob = blobs.get(decodeURIComponent(path.split('/').at(-1)));
+  if (blob) { window.blobRequests++; return new Response(bytesToArrayBuffer(blob), { headers: { 'Content-Length': String(blob.length) } }); }
+  return Response.json({ error: 'unexpected fixture request' }, { status: 404 });
+};
+window.runImages = async () => {
+  const results = [];
+  for (const file of ['sample.png', 'sample.jpg', 'sample.webp', 'animated.gif']) {
+    const png = await imageToPNG(await (await originalFetch(`/tests/fixtures/${file}`)).blob());
+    const bitmap = await createImageBitmap(png);
+    if (png.type !== 'image/png' || bitmap.width !== 4 || bitmap.height !== 3) throw new Error(`Invalid PNG output: ${file}`);
+    results.push({ file, mime: png.type, width: bitmap.width, height: bitmap.height }); bitmap.close();
+  }
+  const bitmap = window.createImageBitmap; const canvas = window.OffscreenCanvas;
+  window.createImageBitmap = undefined; window.OffscreenCanvas = undefined;
+  try {
+    const png = await imageToPNG(await (await originalFetch('/tests/fixtures/sample.jpg')).blob());
+    const decoded = await bitmap(png);
+    if (decoded.width !== 4 || decoded.height !== 3) throw new Error('Invalid fallback PNG');
+    results.push({ file: 'HTML fallback', mime: png.type, width: decoded.width, height: decoded.height }); decoded.close();
+  } finally { window.createImageBitmap = bitmap; window.OffscreenCanvas = canvas; }
+  try { await imageToPNG(new Blob(['bad image'])); throw new Error('Corrupt image accepted'); }
+  catch (error) { if (!error.message.includes('解码')) throw error; results.push({ file: 'corrupt', rejected: true }); }
+  return results;
+};
+render(() => App(), document.querySelector('#root'));
+// Exercise a delayed clipboard write with a real user click and API readback.
+const imageBytes = new Uint8Array(await (await originalFetch('/tests/fixtures/sample.jpg')).arrayBuffer());
+window.copyState = 'idle';
+const copyProbe = document.createElement('button');
+copyProbe.id = 'copy-probe'; copyProbe.textContent = '测试图片复制';
+copyProbe.onclick = () => {
+  window.copyState = 'pending';
+  void writeBinaryClipToClipboard(navigator.clipboard, { kind: 'image', mime: 'image/jpeg' }, async () => {
+    await new Promise(resolve => setTimeout(resolve, 30)); return imageBytes;
+  }).then(async () => {
+    window.copyState = { writeResolved: true, readPending: true };
+    const items = await navigator.clipboard.read();
+    const png = await items[0].getType('image/png');
+    const image = await createImageBitmap(png);
+    window.copyState = { writeResolved: true, types: items[0].types, mime: png.type, width: image.width, height: image.height };
+    image.close();
+  }).catch(error => {
+    window.copyState = { writeResolved: window.copyState?.writeResolved === true, error: error.message, name: error.name };
+  });
+};
+document.body.append(copyProbe);
+window.ready = true;
+</script></body></html>

@@ -1,0 +1,86 @@
+{
+  "date": "2026-12-05T09:53:57.096Z",
+  "browser": {
+    "acceptInsecureCerts": true,
+    "browserName": "firefox",
+    "browserVersion": "161.0.1",
+    "platformName": "linux",
+    "setWindowRect": true,
+    "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0",
+    "moz:buildID": "20261130185826",
+    "moz:headless": true,
+    "moz:platformVersion": "6.18.39+rpt-rpi-v8",
+    "moz:processID": 2057202,
+    "moz:profile": "/tmp/openclip-delivery-firefox",
+    "moz:shutdownTimeout": 73000
+  },
+  "files": [
+    {
+      "name": "原始文件.bin",
+      "bytes": 4,
+      "diskContentVerified": true,
+      "retryWithoutFetch": true
+    },
+    {
+      "name": "empty.zip",
+      "bytes": 0,
+      "diskContentVerified": true,
+      "retryWithoutFetch": true
+    },
+    {
+      "name": "分片文件.zip",
+      "bytes": 11,
+      "diskContentVerified": true,
+      "retryWithoutFetch": true
+    }
+  ],
+  "defaultSkippedRejectingPicker": true,
+  "explicitLocalSaveFallback": true,
+  "images": [
+    {
+      "file": "sample.png",
+      "mime": "image/png",
+      "width": 4,
+      "height": 3
+    },
+    {
+      "file": "sample.jpg",
+      "mime": "image/png",
+      "width": 4,
+      "height": 3
+    },
+    {
+      "file": "sample.webp",
+      "mime": "image/png",
+      "width": 4,
+      "height": 3
+    },
+    {
+      "file": "animated.gif",
+      "mime": "image/png",
+      "width": 4,
+      "height": 3
+    },
+    {
+      "file": "HTML fallback",
+      "mime": "image/png",
+      "width": 4,
+      "height": 3
+    },
+    {
+      "file": "corrupt",
+      "rejected": true
+    }
+  ],
+  "clipboard": {
+    "writeResolved": true,
+    "types": [
+      "image/png"
+    ],
+    "mime": "image/png",
+    "width": 4,
+    "height": 3
+  },
+  "externalApplicationPaste": "not tested",
+  "physicalDevices": "not tested"
+}

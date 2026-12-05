@@ -1,6 +1,7 @@
-import { abortError, checkAbort, isAbortError } from './abort';
+import { abortError, abortable, checkAbort, isAbortError } from './abort';
 import { textLinks } from './text_links';
-import { downloadDecryptedClip, pickSaveFile, retryChunk, saveDecryptedClip, transferPolicy } from './transfer_io';
+import { downloadDecryptedClip, LocalSaveError, pickSaveFile, retryChunk, saveDecryptedClip, transferPolicy } from './transfer_io';
+import { canShareFile, fileShareAvailable, loadDownloadMode, prepareDownload, savePickerFailure, storeDownloadMode, type DownloadMode, type PreparedDownload } from './file_delivery';
 import {
   Bell,
   Camera,
@@ -20,6 +21,7 @@ import {
   QrCode,
   RefreshCw,
   Send,
+  Share2,
   ToggleLeft,
   ToggleRight,
   Trash2,
@@ -161,8 +163,13 @@ export default function App() {
   const [index, setIndex] = createSignal<ClipIndex>(emptyIndex());
   const [baseHash, setBaseHash] = createSignal('');
   const [textDraft, setTextDraft] = createSignal('');
-  const [copyCapabilities, setCopyCapabilities] = createSignal(clipboardCapabilities());
+  const [copyCapabilities] = createSignal(clipboardCapabilities());
   const [preparedImages, setPreparedImages] = createSignal<Record<string, Blob>>({});
+  const [preparedTexts, setPreparedTexts] = createSignal<Record<string, string>>({});
+  const [downloadMode, setDownloadMode] = createSignal<DownloadMode>(loadDownloadMode());
+  const [preparedDownloads, setPreparedDownloads] = createSignal<Record<string, { resource: PreparedDownload; shareable: boolean; started: boolean }>>({});
+  const [saveFallbacks, setSaveFallbacks] = createSignal<Record<string, string>>({});
+  const [shareUnavailable, setShareUnavailable] = createSignal<Record<string, boolean>>({});
   const [cancellable, setCancellable] = createSignal(false);
   const [cancelling, setCancelling] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
@@ -211,20 +218,40 @@ export default function App() {
   let toastID = 0;
   const toastTimers = new Map<number, number>();
   const plainCache = new Map<string, Uint8Array>();
-  const pendingDownloadCleanups = new Set<() => void>();
   type Task = { id: string; controller: AbortController; group: ActiveGroup | null; session?: string; committing?: boolean };
   let task: Task | null = null;
   let taskFinished = Promise.resolve();
   let finishTask: (() => void) | undefined;
   const imageTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  function clearPreparedImages() { imageTimers.forEach(clearTimeout); imageTimers.clear(); setPreparedImages({}); }
+  const textTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  function clearPreparedCopies() {
+    imageTimers.forEach(clearTimeout); imageTimers.clear(); setPreparedImages({});
+    textTimers.forEach(clearTimeout); textTimers.clear(); setPreparedTexts({});
+  }
   function forgetPreparedImage(id: string) { clearTimeout(imageTimers.get(id)); imageTimers.delete(id); setPreparedImages((items) => { const next = { ...items }; delete next[id]; return next; }); }
   function rememberPreparedImage(id: string, png: Blob, current: Task | null) {
     if (task !== current || current?.controller.signal.aborted) return;
     forgetPreparedImage(id); setPreparedImages((items) => ({ ...items, [id]: png }));
     imageTimers.set(id, setTimeout(() => forgetPreparedImage(id), 60000));
   }
-  function cancelTask() { if (!task || task.controller.signal.aborted) return; setCancelling(true); setOperationLabel('正在中止'); clearPreparedImages(); task.controller.abort(); }
+  function forgetPreparedText(id: string) {
+    clearTimeout(textTimers.get(id)); textTimers.delete(id);
+    setPreparedTexts((items) => { const next = { ...items }; delete next[id]; return next; });
+  }
+  function rememberPreparedText(id: string, text: string, current: Task | null) {
+    if (task !== current || current?.controller.signal.aborted) return;
+    forgetPreparedText(id); setPreparedTexts((items) => ({ ...items, [id]: text }));
+    textTimers.set(id, setTimeout(() => forgetPreparedText(id), 60000));
+  }
+  function forgetPreparedDownload(id: string) { preparedDownloads()[id]?.resource.release(); }
+  function clearPreparedDownloads() {
+    Object.values(preparedDownloads()).forEach((entry) => entry.resource.release());
+    setSaveFallbacks({}); setShareUnavailable({});
+  }
+  function cancelTask() {
+    if (!task || task.controller.signal.aborted) return;
+    setCancelling(true); setOperationLabel('正在中止'); clearPreparedCopies(); clearPreparedDownloads(); task.controller.abort();
+  }
   function taskSignal() { return task?.controller.signal; }
   function beginTransferTask() { setCancellable(true); checkAbort(taskSignal()); }
   let wireBytes = 0;
@@ -432,7 +459,8 @@ export default function App() {
 
   onCleanup(() => {
     cancelTask();
-    clearPreparedImages();
+    clearPreparedCopies();
+    clearPreparedDownloads();
     window.removeEventListener('paste', handlePaste);
     window.removeEventListener('dragover', preventDefault);
     window.removeEventListener('drop', handleDrop);
@@ -449,8 +477,6 @@ export default function App() {
     closeCryptoWorker();
     closeSha256Worker();
     plainCache.clear();
-    pendingDownloadCleanups.forEach((cleanup) => cleanup());
-    pendingDownloadCleanups.clear();
     Object.values(previewUrls()).forEach(URL.revokeObjectURL);
     toastTimers.forEach((timer) => window.clearTimeout(timer));
     toastTimers.clear();
@@ -578,7 +604,8 @@ export default function App() {
 
   async function activateExistingGroup(saved: SavedGroup) {
     const opened = await activateGroup(saved);
-    clearPreparedImages();
+    clearPreparedCopies();
+    clearPreparedDownloads();
     closeIndexEvents();
     clearPreviewUrls();
     clearExpandedText();
@@ -602,7 +629,8 @@ export default function App() {
 
   function leaveGroup() {
     cancelTask();
-    clearPreparedImages();
+    clearPreparedCopies();
+    clearPreparedDownloads();
     closeIndexEvents();
     clearPreviewUrls();
     clearExpandedText();
@@ -1260,18 +1288,18 @@ export default function App() {
       const nav = requireClipboardAccess();
       try {
         if (clip.kind === 'text') {
-          await writeTextClipToClipboard(nav, async () => textDecoder.decode(await plainBytes(clip)));
-          recordClipboardOutcome('text'); return;
+          const ready = preparedTexts()[clip.id];
+          await writeTextClipToClipboard(nav, ready !== undefined ? ready : async () => textDecoder.decode(await plainBytes(clip)), {
+            signal: taskSignal(), onPrepared: (text) => rememberPreparedText(clip.id, text, current)
+          });
+          forgetPreparedText(clip.id); recordClipboardOutcome('text'); return;
         }
         const ready = preparedImages()[clip.id];
-        if (ready) await writePNGToClipboard(nav, ready);
+        if (ready) await writePNGToClipboard(nav, ready, taskSignal());
         else await writeBinaryClipToClipboard(nav, clip, () => plainBytes(clip), { signal: taskSignal(), onPrepared: (png) => rememberPreparedImage(clip.id, png, current) });
         forgetPreparedImage(clip.id);
         return '已复制图片';
       } catch (error) {
-        if (apiErrorStatus(error) === undefined && error instanceof Error && error.name === 'NotSupportedError') {
-          setCopyCapabilities((caps) => ({ ...caps, [clip.kind]: 'unsupported' })); forgetPreparedImage(clip.id);
-        }
         if (clip.kind === 'text') recordClipboardOutcome('text', error);
         throw error;
       }
@@ -1518,24 +1546,105 @@ export default function App() {
     return sha256Base64Url(await plainBytes(clip));
   }
 
-  async function downloadClip(clip: ClipEntry) {
-    // Invoke the picker during the click, before starting any asynchronous preparation.
-    let pending: ReturnType<typeof pickSaveFile>;
-    try { pending = pickSaveFile(clip); } catch (error) { showToast(displayError(error), 'error'); return; }
+  function chooseDownloadMode(mode: DownloadMode) {
+    setDownloadMode(mode); storeDownloadMode(mode);
+  }
+
+  function showSaveFallback(clip: ClipEntry, message: string, cancelled = false) {
+    setSaveFallbacks((items) => ({ ...items, [clip.id]: message }));
+    showToast(message, cancelled ? 'info' : 'error');
+    return false as const;
+  }
+
+  function clearSaveFallback(id: string) {
+    setSaveFallbacks((items) => { const next = { ...items }; delete next[id]; return next; });
+  }
+
+  async function prepareClipDownload(clip: ClipEntry) {
+    const existing = preparedDownloads()[clip.id];
+    if (existing) return existing;
+    const current = task!;
+    const blob = await saveDecryptedClip(requireGroup(), clip, undefined, { signal: current.controller.signal, taskId: current.id,
+      progress: (progress) => updateTransfer(progress.loaded, progress.total, current.id),
+      onRetry: (waiting) => { if (task === current && !current.controller.signal.aborted) setOperationLabel(waiting ? '等待重试' : '下载中'); } });
+    checkAbort(current.controller.signal);
+    const resource = prepareDownload(clip, blob!, () => {
+      setPreparedDownloads((items) => { const next = { ...items }; delete next[clip.id]; return next; });
+    });
+    const entry = { resource, shareable: canShareFile(resource.file), started: false };
+    setPreparedDownloads((items) => ({ ...items, [clip.id]: entry }));
+    return entry;
+  }
+
+  function markDownloadStarted(id: string) {
+    setPreparedDownloads((items) => items[id] ? { ...items, [id]: { ...items[id], started: true } } : items);
+  }
+
+  async function downloadClip(clip: ClipEntry, mode = downloadMode()) {
     await run(async () => {
       beginTransferTask();
       const current = task!;
-      const handle = await pending;
+      if (mode === 'browser') {
+        const entry = await prepareClipDownload(clip);
+        checkAbort(current.controller.signal);
+        entry.resource.start(); markDownloadStarted(clip.id); clearSaveFallback(clip.id);
+        return '已发起下载';
+      }
+      // run() calls this action synchronously in the click handler, preserving activation.
+      let handle;
+      try {
+        const pending = pickSaveFile(clip);
+        if (!pending) return showSaveFallback(clip, savePickerFailure());
+        handle = await abortable(pending, current.controller.signal);
+        if (!handle) return showSaveFallback(clip, savePickerFailure(new Error('no save handle')));
+      } catch (error) {
+        checkAbort(current.controller.signal);
+        return showSaveFallback(clip, savePickerFailure(error), isAbortError(error));
+      }
       checkAbort(current.controller.signal);
       setOperationLabel('下载中');
-      const blob = await saveDecryptedClip(requireGroup(), clip, handle, { signal: current.controller.signal, taskId: current.id,
-        progress: (progress) => updateTransfer(progress.loaded, progress.total, current.id),
-        onRetry: (waiting) => { if (task === current && !current.controller.signal.aborted) setOperationLabel(waiting ? '等待重试' : '下载中'); } });
-      if (blob) {
-        const cleanup = downloadPlain(clip, blob, () => pendingDownloadCleanups.delete(cleanup));
-        pendingDownloadCleanups.add(cleanup);
+      try {
+        await saveDecryptedClip(requireGroup(), clip, handle, { signal: current.controller.signal, taskId: current.id,
+          progress: (progress) => updateTransfer(progress.loaded, progress.total, current.id),
+          onRetry: (waiting) => { if (task === current && !current.controller.signal.aborted) setOperationLabel(waiting ? '等待重试' : '下载中'); } });
+      } catch (error) {
+        checkAbort(current.controller.signal);
+        if (error instanceof LocalSaveError) return showSaveFallback(clip, error.message);
+        throw error;
       }
-    }, '已下载', '准备下载');
+      clearSaveFallback(clip.id);
+      return '已保存';
+    }, '', mode === 'local' ? '选择保存位置' : '准备下载');
+  }
+
+  async function prepareFileShare(clip: ClipEntry) {
+    await run(async () => {
+      beginTransferTask();
+      const entry = await prepareClipDownload(clip);
+      if (!entry.shareable) {
+        setShareUnavailable((items) => ({ ...items, [clip.id]: true }));
+        showToast('当前平台不支持分享此文件，请使用下载', 'info');
+        return false;
+      }
+      return '文件已准备，请点击系统分享';
+    }, '', '准备分享');
+  }
+
+  async function sharePreparedFile(clip: ClipEntry) {
+    await run(async () => {
+      const entry = preparedDownloads()[clip.id];
+      if (!entry || !canShareFile(entry.resource.file)) {
+        showToast('当前平台不支持分享此文件，请使用下载', 'info'); return false;
+      }
+      try {
+        // A separate user click opens sharing with an already prepared File.
+        await navigator.share({ files: [entry.resource.file] });
+        return '已打开系统分享';
+      } catch (error) {
+        showToast(isAbortError(error) ? '已取消分享' : '无法打开系统分享，请重新点击或使用下载', isAbortError(error) ? 'info' : 'error');
+        return false;
+      }
+    }, '', '打开系统分享');
   }
 
   async function previewClip(clip: ClipEntry) {
@@ -1662,6 +1771,7 @@ export default function App() {
       });
       setPreviewModalClipId((current) => (current === clip.id ? '' : current));
       clearExpandedText(clip.id);
+      forgetPreparedImage(clip.id); forgetPreparedText(clip.id); forgetPreparedDownload(clip.id); clearSaveFallback(clip.id);
       forgetPlainBytes(group.id, clip.id);
     }, '已删除');
   }
@@ -1963,6 +2073,10 @@ export default function App() {
 
       <section class="workspace-toolbar" aria-label="剪贴板工具栏">
         <Show when={unlocked()}>
+          <div class="toolbar-actions download-modes" role="group" aria-label="下载方式">
+            <button class={`icon-toggle ${downloadMode() === 'browser' ? 'enabled' : ''}`} title="浏览器下载" aria-pressed={downloadMode() === 'browser'} disabled={busy()} onClick={() => chooseDownloadMode('browser')}><Download aria-hidden="true" size={17} />浏览器下载</button>
+            <button class={`icon-toggle ${downloadMode() === 'local' ? 'enabled' : ''}`} title="保存到本地" aria-pressed={downloadMode() === 'local'} disabled={busy()} onClick={() => chooseDownloadMode('local')}><FileIcon aria-hidden="true" size={17} />保存到本地</button>
+          </div>
           <div class="toolbar-actions" role="group" aria-label="密钥">
             <button class="icon-button" title="复制密钥" disabled={busy()} onClick={() => void copyInviteKey()}><Copy aria-hidden="true" size={17} />复制密钥</button>
             <button class="icon-button" title="密钥二维码" disabled={busy()} onClick={() => void showInviteCodeQR()}><QrCode aria-hidden="true" size={17} />密钥二维码</button>
@@ -2132,8 +2246,8 @@ export default function App() {
                   </div>
                   <div class="clip-actions">
                     <Show when={clip.kind !== 'file' && copyCapabilities()[clip.kind] !== 'unsupported'}>
-                      <button class="icon-button" title={preparedImages()[clip.id] ? '再次复制' : imageCopyLabel(clip)} disabled={busy()} onClick={() => void copyClip(clip)}>
-                        <Copy aria-hidden="true" size={17} />{preparedImages()[clip.id] ? '再次复制' : imageCopyLabel(clip)}
+                      <button class="icon-button" title={preparedImages()[clip.id] || preparedTexts()[clip.id] !== undefined ? '再次复制' : imageCopyLabel(clip)} disabled={busy()} onClick={() => void copyClip(clip)}>
+                        <Copy aria-hidden="true" size={17} />{preparedImages()[clip.id] || preparedTexts()[clip.id] !== undefined ? '再次复制' : imageCopyLabel(clip)}
                       </button>
                     </Show>
                     <Show when={clip.kind === 'image'}>
@@ -2164,9 +2278,20 @@ export default function App() {
                       </button>
                     </Show>
                     <Show when={clip.kind !== 'text'}>
-                      <button class="icon-button" title="下载" disabled={busy()} onClick={() => void downloadClip(clip)}>
-                        <Download aria-hidden="true" size={17} />下载
+                      <button class="icon-button" title={downloadMode() === 'local' ? '保存文件' : '下载'} disabled={busy()} onClick={() => void downloadClip(clip)}>
+                        <Download aria-hidden="true" size={17} />{downloadMode() === 'local' ? '保存到本地' : '下载'}
                       </button>
+                      <Show when={saveFallbacks()[clip.id]}>
+                        <span class="delivery-feedback" role="status">{saveFallbacks()[clip.id]}</span>
+                        <button class="icon-button" title="改用浏览器下载" disabled={busy()} onClick={() => void downloadClip(clip, 'browser')}><Download aria-hidden="true" size={17} />改用浏览器下载</button>
+                      </Show>
+                      <Show when={preparedDownloads()[clip.id]}>
+                        <a class="icon-button download-link" href={preparedDownloads()[clip.id]?.resource.url} download={preparedDownloads()[clip.id]?.resource.file.name}
+                          title={preparedDownloads()[clip.id]?.started ? '再次下载' : '下载文件'} onClick={() => { markDownloadStarted(clip.id); showToast('已发起下载'); }}><Download aria-hidden="true" size={17} />{preparedDownloads()[clip.id]?.started ? '再次下载' : '下载文件'}</a>
+                      </Show>
+                      <Show when={fileShareAvailable() && !shareUnavailable()[clip.id] && (!preparedDownloads()[clip.id] || preparedDownloads()[clip.id].shareable)}>
+                        <button class="icon-button" title={preparedDownloads()[clip.id]?.shareable ? '系统分享' : '准备分享'} disabled={busy()} onClick={() => void (preparedDownloads()[clip.id]?.shareable ? sharePreparedFile(clip) : prepareFileShare(clip))}><Share2 aria-hidden="true" size={17} />{preparedDownloads()[clip.id]?.shareable ? '系统分享' : '准备分享'}</button>
+                      </Show>
                     </Show>
                     <button class="icon-button" title={clip.pinned ? '取消置顶' : '置顶'} disabled={busy()} onClick={() => void togglePin(clip)}>
                       <Show when={clip.pinned} fallback={<Pin aria-hidden="true" size={17} />}><PinOff aria-hidden="true" size={17} /></Show>{clip.pinned ? '取消置顶' : '置顶'}
@@ -2252,6 +2377,13 @@ export default function App() {
             <Show when={previewUrls()[previewModalClip()!.id]}>
               <img class="image-preview-large" src={previewUrls()[previewModalClip()!.id]} alt={previewModalClip()!.name || '图片预览'} width="960" height="720" />
             </Show>
+            <div class="image-delivery-actions">
+              <span>可长按图片使用系统菜单</span>
+              <button class="icon-button" title="下载原图" disabled={busy()} onClick={() => void downloadClip(previewModalClip()!, 'browser')}><Download aria-hidden="true" size={17} />下载原图</button>
+              <Show when={fileShareAvailable() && !shareUnavailable()[previewModalClip()!.id] && (!preparedDownloads()[previewModalClip()!.id] || preparedDownloads()[previewModalClip()!.id].shareable)}>
+                <button class="icon-button" title={preparedDownloads()[previewModalClip()!.id]?.shareable ? '系统分享图片' : '准备分享图片'} disabled={busy()} onClick={() => void (preparedDownloads()[previewModalClip()!.id]?.shareable ? sharePreparedFile(previewModalClip()!) : prepareFileShare(previewModalClip()!))}><Share2 aria-hidden="true" size={17} />{preparedDownloads()[previewModalClip()!.id]?.shareable ? '系统分享' : '准备分享'}</button>
+              </Show>
+            </div>
           </section>
         </div>
       </Show>
@@ -2530,7 +2662,7 @@ function writeStorageObject(key: string, value: Record<string, unknown>) {
 function displayError(err: unknown) {
   const message = err instanceof Error ? err.message : String(err);
   if (err instanceof DOMException && (err.name === 'NotAllowedError' || err.name === 'SecurityError')) {
-    return '浏览器拒绝本次剪贴板操作。请确认页面在前台，并允许此站点读写剪贴板。';
+    return '浏览器拒绝本次剪贴板操作，请保持页面在前台并重新点击。';
   }
   if (err instanceof DOMException && err.name === 'OperationError') {
     return '操作失败：浏览器加密、签名或文件读取没有返回具体原因。请确认剪贴板密钥匹配，并把过大的内容拆小后重试。';
@@ -2539,19 +2671,6 @@ function displayError(err: unknown) {
     return '操作失败：浏览器加密、签名或文件读取没有返回具体原因。请确认剪贴板密钥匹配，并把过大的内容拆小后重试。';
   }
   return message;
-}
-
-function downloadPlain(clip: ClipEntry, bytes: Blob | Uint8Array, onReleased: () => void): () => void {
-  const url = URL.createObjectURL(bytes instanceof Blob ? bytes : new Blob([bytesToArrayBuffer(bytes)], { type: clip.mime || 'application/octet-stream' }));
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = clip.name || `${clip.id}.bin`;
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  const release = () => { clearTimeout(timer); URL.revokeObjectURL(url); onReleased(); };
-  const timer = setTimeout(release, 60000);
-  return release;
 }
 
 function nextAnimationFrame(): Promise<void> {

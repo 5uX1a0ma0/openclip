@@ -242,11 +242,37 @@ function textInput(text: string): PlainClipInput | null {
   return { source: { bytes }, size: bytes.byteLength, kind: 'text', name: '文本', mime: 'text/plain;charset=utf-8', preview: text.slice(0, 160) };
 }
 
-export async function writeTextClipToClipboard(nav: RichClipboard, loadText: () => Promise<string>): Promise<void> {
+export function clipboardWriteFailureMessage(kind: 'text' | 'image', error: unknown, userAgent = globalThis.navigator?.userAgent || ''): string {
+  const target = kind === 'image' ? '图片' : '文本';
+  if (error instanceof Error && error.name === 'NotSupportedError') return `浏览器无法写入${target}剪贴板，请再次点击重试${kind === 'image' ? '，或打开大图、下载图片' : ''}。`;
+  const chromium = /Chrome|Chromium|Edg\//i.test(userAgent) && !/Firefox|FxiOS/i.test(userAgent);
+  return `${target}剪贴板写入失败，请保持页面在前台并再次点击${chromium ? '；若仍被拒绝，请检查站点剪贴板权限' : '重试'}。`;
+}
+
+export class ClipboardWriteError extends Error {
+  constructor(kind: 'text' | 'image', cause: unknown) {
+    super(clipboardWriteFailureMessage(kind, cause), { cause });
+    this.name = cause instanceof Error ? cause.name : 'ClipboardWriteError';
+  }
+}
+
+export async function writeTextClipToClipboard(
+  nav: RichClipboard, source: string | (() => Promise<string>),
+  options: { signal?: AbortSignal; onPrepared?: (text: string) => void } = {}
+): Promise<void> {
+  checkAbort(options.signal);
   if (!nav.writeText && (!nav.write || typeof ClipboardItem === 'undefined')) {
     throw new Error('当前浏览器不支持复制文本。');
   }
-  const pending = loadText();
+  // A prepared string can be submitted without awaiting, even with only writeText.
+  if (typeof source === 'string') {
+    try {
+      const writing = nav.writeText ? nav.writeText(source) : nav.write!([new ClipboardItem({ 'text/plain': new Blob([source], { type: 'text/plain' }) })]);
+      await abortable(writing, options.signal);
+      return;
+    } catch (error) { checkAbort(options.signal); throw new ClipboardWriteError('text', error); }
+  }
+  const pending = source().then((text) => { checkAbort(options.signal); options.onPrepared?.(text); return text; });
   // A permission rejection can arrive before a download/decryption finishes.
   void pending.catch(() => undefined);
   let item: ClipboardItem | undefined;
@@ -258,23 +284,23 @@ export async function writeTextClipToClipboard(nav: RichClipboard, loadText: () 
   try {
     if (item && nav.write) {
       // Reserve user activation in the click handler, before asynchronous decryption.
-      await nav.write([item]);
-      await pending;
+      await abortable(nav.write([item]), options.signal);
+      await abortable(pending, options.signal);
     } else if (nav.writeText) {
-      await nav.writeText(await pending);
+      await abortable(nav.writeText(await abortable(pending, options.signal)), options.signal);
     } else {
       throw new Error('unsupported');
     }
   } catch (error) {
-    await pending; // Preserve content loading errors and make retries use the cached plaintext.
-    const failure = new Error('复制失败，请允许剪贴板写入后重试。');
-    if (error instanceof Error) failure.name = error.name;
-    throw failure;
+    checkAbort(options.signal);
+    await abortable(pending, options.signal); // Retain prepared text for a new click and preserve loading errors.
+    throw new ClipboardWriteError('text', error);
   }
 }
 
 export type ClipboardSupport = 'supported' | 'unsupported' | 'unknown';
 export type ClipboardCapabilities = { text: ClipboardSupport; image: ClipboardSupport; file: 'unsupported' };
+// These are API/format declarations. Only a resolved write is recorded as success.
 export type ClipboardOutcome = { kind: 'text' | 'image'; result: 'success' | 'permission' | 'format' | 'error'; host: string; time: number };
 export const clipboardOutcomes: ClipboardOutcome[] = [];
 
@@ -342,18 +368,20 @@ export async function imageToPNG(blob: Blob, signal?: AbortSignal): Promise<Blob
   } finally { bitmap?.close(); if (imageURL) URL.revokeObjectURL(imageURL); }
 }
 
-export async function writePNGToClipboard(nav: RichClipboard, png: Blob | Promise<Blob>): Promise<void> {
-  if (clipboardCapabilities(nav).image === 'unsupported' || !nav.write) throw new DOMException('图片格式不支持', 'NotSupportedError');
+export async function writePNGToClipboard(nav: RichClipboard, png: Blob | Promise<Blob>, signal?: AbortSignal): Promise<void> {
+  checkAbort(signal);
+  if (clipboardCapabilities(nav).image === 'unsupported' || !nav.write) throw new ClipboardWriteError('image', new DOMException('图片格式不支持', 'NotSupportedError'));
   const pending = Promise.resolve(png);
   void pending.catch(() => undefined);
   try {
     // This invocation remains synchronous with the click, including when preparation is pending.
-    await nav.write([new ClipboardItem({ 'image/png': png })]);
-    await pending;
+    await abortable(nav.write([new ClipboardItem({ 'image/png': png })]), signal);
+    await abortable(pending, signal);
     recordClipboardOutcome('image');
   } catch (error) {
-    let failure = error;
-    try { await pending; } catch (preparationError) { failure = preparationError; }
+    checkAbort(signal);
+    let failure: unknown = new ClipboardWriteError('image', error);
+    try { await abortable(pending, signal); } catch (preparationError) { failure = preparationError; }
     recordClipboardOutcome('image', failure);
     throw failure;
   }
@@ -367,9 +395,12 @@ export async function writeBinaryClipToClipboard(
 ): Promise<'native'> {
   if (clip.kind !== 'image') throw new DOMException('请使用下载', 'NotSupportedError');
   if (clipboardCapabilities(nav).image === 'unsupported') throw new DOMException('图片格式不支持，请使用下载', 'NotSupportedError');
-  const png = loadPlain().then((bytes) => imageToPNG(new Blob([bytesToArrayBuffer(bytes)], { type: clip.mime || 'image/png' }), options.signal))
+  const png = loadPlain().then(async (bytes) => {
+    try { return await imageToPNG(new Blob([bytesToArrayBuffer(bytes)], { type: clip.mime || 'image/png' }), options.signal); }
+    catch (error) { checkAbort(options.signal); throw new Error(`图片准备失败：${error instanceof Error ? error.message : String(error)}`, { cause: error }); }
+  })
     .then((blob) => { checkAbort(options.signal); options.onPrepared?.(blob); return blob; });
-  await writePNGToClipboard(nav, png);
+  await writePNGToClipboard(nav, png, options.signal);
   return 'native';
 }
 

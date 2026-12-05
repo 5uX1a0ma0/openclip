@@ -77,7 +77,7 @@ async function clearLegacyBadge() {
   }
 }
 
-const cacheName = 'openclip-shell-v3';
+const cacheName = 'openclip-shell-v4';
 const shellFiles = [
   '/',
   '/manifest.webmanifest',

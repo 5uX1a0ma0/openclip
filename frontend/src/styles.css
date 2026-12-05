@@ -674,6 +674,24 @@ button:hover,
   min-width: 0;
   max-width: 100%;
 }
+.delivery-feedback {
+  flex-basis: 100%;
+  color: var(--color-muted);
+  font-size: var(--font-size-caption);
+  overflow-wrap: anywhere;
+}
+.download-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-height: var(--height-control);
+  padding: var(--space-5) var(--space-6);
+  border-radius: var(--radius-control);
+  font-size: var(--font-size-caption);
+  font-weight: 650;
+  text-decoration: none;
+}
+.download-link:focus-visible { outline: 3px solid var(--color-focus); outline-offset: 2px; }
 .preview-caption { display: flex; align-items: center; justify-content: center; gap: var(--space-3); padding: var(--space-4); }
 
 .empty {
@@ -844,9 +862,20 @@ button:hover,
   height: auto;
   display: block;
   width: 100%;
-  max-height: calc(100dvh - 104px);
+  min-height: 0;
+  max-height: calc(100dvh - 164px);
   object-fit: contain;
   background: #eef3f0;
+}
+.image-delivery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+  flex-shrink: 0;
+  margin-top: var(--space-4);
+  font-size: var(--font-size-caption);
+  color: var(--color-muted);
 }
 
 /* 4. Responsive layout */

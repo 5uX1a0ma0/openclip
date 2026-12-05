@@ -31,9 +31,16 @@ export async function retryChunk<T>(action: () => Promise<T>, signal?: AbortSign
 }
 export type WritableFile = { write(data: BufferSource | Blob): Promise<void>; close(): Promise<void>; abort(reason?: unknown): Promise<void> };
 export type SaveHandle = { createWritable(): Promise<WritableFile> };
+export class LocalSaveError extends Error {
+  constructor(public phase: 'open' | 'write' | 'close', cause: unknown) {
+    const permission = cause instanceof Error && /^(NotAllowedError|SecurityError)$/.test(cause.name);
+    super(permission ? '本地保存权限被拒绝，请重新选择或改用浏览器下载' : phase === 'open' ? '无法打开本地文件写入器，请改用浏览器下载' : '写入本地文件失败，请检查存储空间或改用浏览器下载', { cause });
+    this.name = 'LocalSaveError';
+  }
+}
 export function pickSaveFile(clip: ClipEntry): Promise<SaveHandle> | undefined {
   const picker = (window as unknown as { showSaveFilePicker?: (options: { suggestedName: string }) => Promise<SaveHandle> }).showSaveFilePicker;
-  return picker?.call(window, { suggestedName: clip.name || `${clip.id}.bin` });
+  return typeof picker === 'function' ? picker.call(window, { suggestedName: clip.name || `${clip.id}.bin` }) : undefined;
 }
 export async function downloadDecryptedClip(
   group: ActiveGroup, clip: ClipEntry, consume: (bytes: Uint8Array, index: number) => Promise<void>,
@@ -80,18 +87,39 @@ export async function downloadDecryptedClip(
 }
 export async function saveDecryptedClip(group: ActiveGroup, clip: ClipEntry, handle: SaveHandle | undefined, options: NonNullable<Parameters<typeof downloadDecryptedClip>[3]> = {}): Promise<Blob | undefined> {
   checkAbort(options.signal);
-  const writer = await handle?.createWritable();
+  let writer: WritableFile | undefined;
+  if (handle) {
+    try {
+      const opening = handle.createWritable();
+      // A writer granted after cancellation still needs its transaction discarded.
+      void opening.then((value) => { if (options.signal?.aborted) void value.abort().catch(() => undefined); }, () => undefined);
+      writer = await abortable(opening, options.signal);
+    } catch (error) {
+      checkAbort(options.signal);
+      throw new LocalSaveError('open', error);
+    }
+  }
   const parts: Blob[] = [];
-  const abort = () => { void writer?.abort().catch(() => undefined); };
+  let aborting: Promise<void> | undefined;
+  const abortWriter = (reason?: unknown) => aborting ??= writer?.abort(reason).catch(() => undefined) ?? Promise.resolve();
+  const abort = () => { void abortWriter(); };
   options.signal?.addEventListener('abort', abort, { once: true });
   try {
+    checkAbort(options.signal);
     await downloadDecryptedClip(group, clip, async (bytes) => {
-      if (writer) await abortable(writer.write(bytesToArrayBuffer(bytes)), options.signal);
+      if (writer) {
+        try { await abortable(writer.write(bytesToArrayBuffer(bytes)), options.signal); }
+        catch (error) { checkAbort(options.signal); throw new LocalSaveError('write', error); }
+      }
       else parts.push(new Blob([bytesToArrayBuffer(bytes)]));
     }, options);
     checkAbort(options.signal);
-    if (writer) await abortable(writer.close(), options.signal);
+    if (writer) {
+      try { await abortable(writer.close(), options.signal); }
+      catch (error) { checkAbort(options.signal); throw new LocalSaveError('close', error); }
+      checkAbort(options.signal);
+    }
     else return new Blob(parts, { type: clip.mime || 'application/octet-stream' });
-  } catch (error) { await writer?.abort(error).catch(() => undefined); throw error; }
+  } catch (error) { await abortWriter(error); throw error; }
   finally { options.signal?.removeEventListener('abort', abort); parts.length = 0; }
 }

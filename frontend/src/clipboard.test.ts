@@ -8,7 +8,7 @@ import {
   readSystemClipboardInput,
   tryReadAppClipboardInput,
   writeBinaryClipToClipboard,
-  writeTextClipToClipboard, clipboardCapabilities, imageToPNG
+  writeTextClipToClipboard, clipboardCapabilities, imageToPNG, writePNGToClipboard, clipboardWriteFailureMessage, ClipboardWriteError
 } from './clipboard';
 import type { ClipEntry } from './types';
 
@@ -47,6 +47,19 @@ describe('text clipboard', () => {
     await expect(writeTextClipToClipboard({ writeText: async () => { throw new Error('denied'); } }, async () => 'text')).rejects.toThrow('重试');
     await expect(writeTextClipToClipboard({ write: async () => { throw new Error('denied'); } }, async () => { throw new Error('decrypt failed'); })).rejects.toThrow('decrypt failed');
   });
+  it('retains prepared text and writes it synchronously on a new writeText-only click', async () => {
+    let prepared: string | undefined;
+    const writeText = vi.fn().mockRejectedValueOnce(new DOMException('', 'NotAllowedError')).mockResolvedValue(undefined);
+    await expect(writeTextClipToClipboard({ writeText }, async () => '', { onPrepared: text => { prepared = text; } })).rejects.toBeInstanceOf(ClipboardWriteError);
+    expect(prepared).toBe('');
+    const retry = writeTextClipToClipboard({ writeText }, prepared!);
+    expect(writeText).toHaveBeenCalledTimes(2); expect(writeText).toHaveBeenLastCalledWith('');
+    await retry;
+  });
+  it.each(['Firefox/150', 'Version/26 Safari/605', 'FxiOS/150'])('gives foreground/retry guidance without unavailable permission settings on %s', userAgent => {
+    const message = clipboardWriteFailureMessage('text', new DOMException('', 'NotAllowedError'), userAgent);
+    expect(message).toContain('前台'); expect(message).toContain('重试'); expect(message).not.toContain('站点');
+  });
 });
 
 describe('standard PNG clipboard', () => {
@@ -73,6 +86,23 @@ describe('standard PNG clipboard', () => {
     const write = vi.fn(async () => { throw new DOMException('denied', 'NotAllowedError'); });
     await expect(writeBinaryClipToClipboard({ write }, image, async () => bytes, { onPrepared: png => { prepared = png; } })).rejects.toMatchObject({ name: 'NotAllowedError' });
     expect(prepared?.type).toBe('image/png'); expect(write).toHaveBeenCalledOnce();
+  });
+  it('retries a direct PNG Blob when the host rejects promise-valued clipboard items', async () => {
+    vi.stubGlobal('ClipboardItem', class extends Item {
+      constructor(data: Record<string, Blob | Promise<Blob>>) {
+        if (data['image/png'] instanceof Promise) throw new DOMException('promise rejected', 'NotSupportedError');
+        super(data);
+      }
+    });
+    const write = vi.fn(async () => {}); let prepared: Blob | undefined;
+    await expect(writeBinaryClipToClipboard({ write }, image, async () => bytes, { onPrepared: png => { prepared = png; } })).rejects.toBeInstanceOf(ClipboardWriteError);
+    expect(prepared?.type).toBe('image/png'); expect(write).not.toHaveBeenCalled();
+    const retry = writePNGToClipboard({ write }, prepared!);
+    expect(write).toHaveBeenCalledOnce(); await retry;
+  });
+  it('distinguishes preparation errors from clipboard write rejection', async () => {
+    vi.stubGlobal('createImageBitmap', async () => { throw new Error('bad'); });
+    await expect(writeBinaryClipToClipboard({ write: vi.fn().mockRejectedValue(new DOMException('', 'NotAllowedError')) }, image, async () => bytes)).rejects.toThrow('图片准备失败');
   });
   it('preserves loading errors and rejects decode failures', async () => {
     const write = vi.fn(async (items: ClipboardItem[]) => { await items[0].getType('image/png'); });
