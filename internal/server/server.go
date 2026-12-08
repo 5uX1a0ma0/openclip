@@ -99,13 +99,13 @@ func New(cfg Config, store storage.Store) http.Handler {
 	mux.HandleFunc("GET /api/v1/groups/{groupID}/events", api.withGroupAuth(api.indexEvents))
 	mux.HandleFunc("POST /api/v1/groups/{groupID}/push-subscriptions", api.withGroupAuth(api.postPushSubscription))
 	mux.HandleFunc("DELETE /api/v1/groups/{groupID}/push-subscriptions", api.withGroupAuth(api.deletePushSubscription))
-	mux.HandleFunc("POST /api/v1/groups/{groupID}/blobs", api.withGroupAuth(api.postBlob))
-	mux.HandleFunc("GET /api/v1/groups/{groupID}/blobs/{clipID}", api.withGroupAuth(api.getBlob))
+	mux.HandleFunc("POST /api/v1/groups/{groupID}/blobs", api.withTransferTiming(api.postBlob))
+	mux.HandleFunc("GET /api/v1/groups/{groupID}/blobs/{clipID}", api.withTransferTiming(api.getBlob))
 	mux.HandleFunc("DELETE /api/v1/groups/{groupID}/blobs/{clipID}", api.withGroupAuth(api.deleteBlob))
-	mux.HandleFunc("POST /api/v1/groups/{groupID}/transfers", api.withGroupAuth(api.postTransfer))
-	mux.HandleFunc("GET /api/v1/groups/{groupID}/transfers/{transferID}", api.withGroupAuth(api.getTransfer))
-	mux.HandleFunc("PUT /api/v1/groups/{groupID}/transfers/{transferID}/chunks/{chunkIndex}", api.withGroupAuth(api.putTransferChunk))
-	mux.HandleFunc("POST /api/v1/groups/{groupID}/transfers/{transferID}/commit", api.withGroupAuth(api.commitTransfer))
+	mux.HandleFunc("POST /api/v1/groups/{groupID}/transfers", api.withTransferTiming(api.postTransfer))
+	mux.HandleFunc("GET /api/v1/groups/{groupID}/transfers/{transferID}", api.withTransferTiming(api.getTransfer))
+	mux.HandleFunc("PUT /api/v1/groups/{groupID}/transfers/{transferID}/chunks/{chunkIndex}", api.withTransferTiming(api.putTransferChunk))
+	mux.HandleFunc("POST /api/v1/groups/{groupID}/transfers/{transferID}/commit", api.withTransferTiming(api.commitTransfer))
 	mux.HandleFunc("DELETE /api/v1/groups/{groupID}/transfers/{transferID}", api.withGroupAuth(api.deleteTransfer))
 	mux.HandleFunc("/", api.static)
 	if cfg.Context != nil {
@@ -390,7 +390,10 @@ func (a *API) postBlob(w http.ResponseWriter, r *http.Request, groupID string) {
 		writeError(w, http.StatusInternalServerError, "upload rewind failed")
 		return
 	}
-	if err := a.store.WriteBlob(r.Context(), groupID, clipID, body.reader, body.size); err != nil {
+	endStorage := measureTransferStorage(r.Context())
+	err = a.store.WriteBlob(r.Context(), groupID, clipID, body.reader, body.size)
+	endStorage()
+	if err != nil {
 		writeError(w, http.StatusBadGateway, "openlist write failed")
 		return
 	}
@@ -407,7 +410,9 @@ func (a *API) getBlob(w http.ResponseWriter, r *http.Request, groupID string) {
 		writeError(w, http.StatusBadRequest, "invalid clip id")
 		return
 	}
+	endStorage := measureTransferStorage(r.Context())
 	body, size, err := a.store.ReadBlob(r.Context(), groupID, clipID)
+	endStorage()
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not found")
@@ -423,10 +428,20 @@ func (a *API) getBlob(w http.ResponseWriter, r *http.Request, groupID string) {
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.bin"`, clipID))
+	timed := requestTransferTiming(r.Context()) != nil
+	length := size
+	if timed {
+		w.Header().Set("Content-Type", timedBlobType)
+		length += int64(timingSize)
+	}
 	if size >= 0 {
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", size))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", length))
 	}
 	w.WriteHeader(http.StatusOK)
+	if timed {
+		streamTimedBlob(w, body, size)
+		return
+	}
 	_, _ = io.Copy(w, body)
 }
 
@@ -468,7 +483,9 @@ func (a *API) withGroupAuth(next func(http.ResponseWriter, *http.Request, string
 		r.Body = io.NopCloser(body.reader)
 		r = r.WithContext(contextWithSignedBody(r.Context(), body))
 
+		endStorage := measureTransferStorage(r.Context())
 		group, err := a.store.ReadGroup(r.Context(), groupID)
+		endStorage()
 		if err != nil {
 			if errors.Is(err, storage.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "group not found")
@@ -487,6 +504,9 @@ func (a *API) withGroupAuth(next func(http.ResponseWriter, *http.Request, string
 			return
 		}
 
+		if timing := requestTransferTiming(r.Context()); timing != nil {
+			w = &transferTimingWriter{ResponseWriter: w, timing: timing}
+		}
 		next(w, r, groupID)
 	}
 }
@@ -544,6 +564,7 @@ func (a *API) cors(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", a.cfg.AllowedOrigin)
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Group-ID, X-Request-Timestamp, X-Request-Nonce, X-Request-Signature")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Expose-Headers", "Server-Timing")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -633,8 +654,12 @@ func readSignedBody(w http.ResponseWriter, r *http.Request, limit int64) (*signe
 	}
 	body := http.MaxBytesReader(w, r.Body, limit)
 	defer body.Close()
+	var reader io.Reader = body
+	if timing := requestTransferTiming(r.Context()); timing != nil {
+		reader = timedReader{body, &timing.receive}
+	}
 	if r.ContentLength >= 0 && r.ContentLength <= 1<<20 {
-		raw, err := io.ReadAll(body)
+		raw, err := io.ReadAll(reader)
 		if err != nil {
 			return nil, err
 		}
@@ -651,7 +676,7 @@ func readSignedBody(w http.ResponseWriter, r *http.Request, limit int64) (*signe
 		_ = os.Remove(name)
 	}
 	hasher := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, hasher), body)
+	n, err := io.Copy(io.MultiWriter(tmp, hasher), reader)
 	if err != nil {
 		cleanup()
 		return nil, err

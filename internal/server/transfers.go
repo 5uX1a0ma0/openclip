@@ -32,7 +32,7 @@ func (a *API) readTransfer(w http.ResponseWriter, r *http.Request, group string)
 		writeError(w, 400, "invalid transfer id")
 		return storage.Transfer{}, false
 	}
-	t, err := a.store.ReadTransfer(r.Context(), group, id)
+	t, err := a.readStoredTransfer(r.Context(), group, id)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			writeError(w, 404, "transfer not found")
@@ -42,6 +42,16 @@ func (a *API) readTransfer(w http.ResponseWriter, r *http.Request, group string)
 		return t, false
 	}
 	return t, true
+}
+func (a *API) readStoredTransfer(ctx context.Context, group, id string) (storage.Transfer, error) {
+	endStorage := measureTransferStorage(ctx)
+	defer endStorage()
+	return a.store.ReadTransfer(ctx, group, id)
+}
+func (a *API) writeStoredTransfer(ctx context.Context, t storage.Transfer) error {
+	endStorage := measureTransferStorage(ctx)
+	defer endStorage()
+	return a.store.WriteTransfer(ctx, t)
 }
 func transferResult(w http.ResponseWriter, status int, t storage.Transfer) {
 	// The encrypted commit journal stays in storage; clients only need status and its hash.
@@ -67,7 +77,7 @@ func (a *API) postTransfer(w http.ResponseWriter, r *http.Request, group string)
 	lock := a.indexLock(group)
 	lock.Lock()
 	defer lock.Unlock()
-	existing, err := a.store.ReadTransfer(r.Context(), group, req.ID)
+	existing, err := a.readStoredTransfer(r.Context(), group, req.ID)
 	if err == nil {
 		if len(existing.Chunks) != len(req.Sizes) {
 			writeError(w, 409, "transfer conflict")
@@ -96,7 +106,7 @@ func (a *API) postTransfer(w http.ResponseWriter, r *http.Request, group string)
 		}
 		t.Chunks[i] = storage.TransferChunk{BlobID: id, Size: size}
 	}
-	if a.store.WriteTransfer(r.Context(), t) != nil {
+	if a.writeStoredTransfer(r.Context(), t) != nil {
 		writeError(w, 502, "transfer write failed")
 		return
 	}
@@ -183,13 +193,15 @@ func (a *API) putTransferChunk(w http.ResponseWriter, r *http.Request, group str
 	}()
 	t.Chunks[index].Hash = body.hashHex
 	t.UpdatedAt = time.Now().UnixMilli()
-	if err = a.store.WriteTransfer(ctx, t); err != nil {
+	if err = a.writeStoredTransfer(ctx, t); err != nil {
 		lock.Unlock()
 		writeError(w, 502, "chunk intent write failed")
 		return
 	}
 	lock.Unlock()
+	endStorage := measureTransferStorage(ctx)
 	err = a.store.WriteBlob(ctx, group, chunk.BlobID, body.reader, body.size)
+	endStorage()
 	lock.Lock()
 	defer lock.Unlock()
 	t, ok = a.readTransfer(w, r, group)
@@ -206,7 +218,7 @@ func (a *API) putTransferChunk(w http.ResponseWriter, r *http.Request, group str
 	}
 	t.Chunks[index].Complete = true
 	t.UpdatedAt = time.Now().UnixMilli()
-	if a.store.WriteTransfer(ctx, t) != nil {
+	if a.writeStoredTransfer(ctx, t) != nil {
 		writeError(w, 502, "chunk confirmation failed")
 		return
 	}
@@ -273,7 +285,7 @@ func (a *API) commitTransfer(w http.ResponseWriter, r *http.Request, group strin
 	t.IndexBlob = req.Blob
 	t.ClientID = req.ClientID
 	t.UpdatedAt = time.Now().UnixMilli()
-	if a.store.WriteTransfer(r.Context(), t) != nil {
+	if a.writeStoredTransfer(r.Context(), t) != nil {
 		writeError(w, 502, "commit intent write failed")
 		return
 	}
@@ -284,7 +296,9 @@ func (a *API) commitTransfer(w http.ResponseWriter, r *http.Request, group strin
 	transferResult(w, 200, t)
 }
 func (a *API) currentIndexHash(ctx context.Context, group string) (string, error) {
+	endStorage := measureTransferStorage(ctx)
 	data, err := a.store.ReadIndex(ctx, group)
+	endStorage()
 	if errors.Is(err, storage.ErrNotFound) {
 		return "", nil
 	}
@@ -308,13 +322,16 @@ func (a *API) recoverCommit(ctx context.Context, t *storage.Transfer) error {
 		if err != nil || hash(raw) != t.TargetHash {
 			return fmt.Errorf("invalid commit journal")
 		}
-		if err = a.store.WriteIndex(ctx, t.GroupID, raw); err != nil {
+		endStorage := measureTransferStorage(ctx)
+		err = a.store.WriteIndex(ctx, t.GroupID, raw)
+		endStorage()
+		if err != nil {
 			return err
 		}
 	}
 	t.State = "committed"
 	t.UpdatedAt = time.Now().UnixMilli()
-	if err = a.store.WriteTransfer(ctx, *t); err != nil {
+	if err = a.writeStoredTransfer(ctx, *t); err != nil {
 		return err
 	}
 	a.events.Broadcast(t.GroupID, t.TargetHash)

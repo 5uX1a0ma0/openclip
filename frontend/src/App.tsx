@@ -1,6 +1,8 @@
 import { abortError, abortable, checkAbort, isAbortError } from './abort';
 import { textLinks } from './text_links';
-import { downloadDecryptedClip, LocalSaveError, pickSaveFile, retryChunk, saveDecryptedClip, transferPolicy } from './transfer_io';
+import { downloadDecryptedClip, LocalSaveError, pickSaveFile, retryChunk, saveDecryptedClip, transferPolicy, type DownloadOptions } from './transfer_io';
+import { createChunkMeter, observeTransfer, type TransferDisplay } from './transfer_progress';
+import { measureTransferPhase, observeTransferDiagnostics, transferDiagnosis, transferRequestLabels, transferRequestStages, type TransferMode, type TransferPhase, type TransferReport } from './transfer_diagnostics';
 import { canShareFile, fileShareAvailable, loadDownloadMode, prepareDownload, savePickerFailure, storeDownloadMode, type DownloadMode, type PreparedDownload } from './file_delivery';
 import {
   Bell,
@@ -151,7 +153,6 @@ type ExpandedTextState = {
   text?: string;
   error?: string;
 };
-type TransferState = { loaded: number; total?: number; speed: number };
 const clientId = loadClientId();
 
 export default function App() {
@@ -174,7 +175,8 @@ export default function App() {
   const [cancelling, setCancelling] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [operationLabel, setOperationLabel] = createSignal('');
-  const [transfer, setTransfer] = createSignal<TransferState | null>(null);
+  const [transfer, setTransfer] = createSignal<TransferDisplay | null>(null);
+  const [transferReport, setTransferReport] = createSignal<{ name: string; report: TransferReport }>();
   const [persistentNotice, setPersistentNotice] = createSignal<PersistentNotice | null>(null);
   const [toasts, setToasts] = createSignal<ToastMessage[]>([]);
   const [runtimeConfig, setRuntimeConfig] = createSignal<RuntimeConfig>({
@@ -218,7 +220,10 @@ export default function App() {
   let toastID = 0;
   const toastTimers = new Map<number, number>();
   const plainCache = new Map<string, Uint8Array>();
-  type Task = { id: string; controller: AbortController; group: ActiveGroup | null; session?: string; committing?: boolean };
+  type Task = {
+    id: string; controller: AbortController; group: ActiveGroup | null; session?: string; committing?: boolean;
+    stopTransfer?: () => void; diagnostics?: ReturnType<typeof observeTransferDiagnostics>;
+  };
   let task: Task | null = null;
   let taskFinished = Promise.resolve();
   let finishTask: (() => void) | undefined;
@@ -254,29 +259,27 @@ export default function App() {
   }
   function taskSignal() { return task?.controller.signal; }
   function beginTransferTask() { setCancellable(true); checkAbort(taskSignal()); }
-  let wireBytes = 0;
-  let previousLoaded = 0;
-  let transferSamples: Array<{ time: number; loaded: number }> = [];
 
-  function updateTransfer(loaded: number, total?: number, taskId = task?.id) {
-    if (task?.id !== taskId || task?.controller.signal.aborted) return;
-    const now = performance.now();
-    wireBytes += Math.max(0, loaded - previousLoaded);
-    previousLoaded = loaded;
-    transferSamples.push({ time: now, loaded: wireBytes });
-    transferSamples = transferSamples.filter((sample) => now - sample.time <= 3000).slice(-8);
-    const first = transferSamples[0];
-    const last = transferSamples[transferSamples.length - 1];
-    const speed = first && last && last.time > first.time
-      ? Math.max(0, (last.loaded - first.loaded) * 1000 / (last.time - first.time))
-      : 0;
-    setTransfer({ loaded, ...(total === undefined ? {} : { total }), speed });
+  function startTransfer(current: Task) {
+    current.stopTransfer?.();
+    const observer = observeTransfer((progress) => {
+      if (task === current) setTransfer(progress);
+    }, current.controller.signal);
+    current.stopTransfer = observer.stop;
+    return observer.update;
   }
 
-  function startTransfer(total?: number) {
-    wireBytes = 0; previousLoaded = 0;
-    transferSamples = [];
-    updateTransfer(0, total);
+  function startDiagnostics(current: Task, mode: TransferMode, name: string) {
+    current.diagnostics?.finish();
+    const observer = observeTransferDiagnostics(mode, (report) => {
+      if (task === current && activeGroup() === current.group) setTransferReport({ name, report });
+    }, current.controller.signal);
+    current.diagnostics = observer;
+    return observer;
+  }
+
+  function handlePageHide() {
+    if (cancellable()) cancelTask();
   }
 
   const unlocked = createMemo(() => activeGroup() !== null);
@@ -355,6 +358,7 @@ export default function App() {
     window.addEventListener('focus', handleWindowFocus);
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('pagehide', handlePageHide);
     window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
     window.addEventListener('appinstalled', handleAppInstalled);
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -467,6 +471,7 @@ export default function App() {
     window.removeEventListener('focus', handleWindowFocus);
     window.removeEventListener('online', handleOnline);
     window.removeEventListener('offline', handleOffline);
+    window.removeEventListener('pagehide', handlePageHide);
     window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
     window.removeEventListener('appinstalled', handleAppInstalled);
     navigator.serviceWorker?.removeEventListener('controllerchange', handleServiceWorkerControllerChange);
@@ -604,6 +609,7 @@ export default function App() {
 
   async function activateExistingGroup(saved: SavedGroup) {
     const opened = await activateGroup(saved);
+    setTransferReport(undefined);
     clearPreparedCopies();
     clearPreparedDownloads();
     closeIndexEvents();
@@ -629,6 +635,7 @@ export default function App() {
 
   function leaveGroup() {
     cancelTask();
+    setTransferReport(undefined);
     clearPreparedCopies();
     clearPreparedDownloads();
     closeIndexEvents();
@@ -928,18 +935,19 @@ export default function App() {
   async function persist(next: ClipIndex, group = activeGroup(), hash = baseHash(), session?: string) {
     if (!group) throw new Error('请先打开一个剪贴板');
     const current = task;
+    const diagnostics = session ? current?.diagnostics : undefined;
     let candidate = next;
     let candidateHash = hash;
     for (let attempt = 0; attempt < 3; attempt++) {
       checkAbort(current?.controller.signal);
-      const encrypted = await encryptIndex(group.vaultCryptoKey, candidate);
+      const encrypted = await measureTransferPhase(diagnostics, 'prepare', () => encryptIndex(group.vaultCryptoKey, candidate));
       try {
         let savedHash: string;
         if (session) {
           setOperationLabel('提交中');
           if (current) current.committing = true;
           try {
-            const saved = await commitTransfer(group, session, candidateHash, encrypted, clientId, current?.controller.signal);
+            const saved = await commitTransfer(group, session, candidateHash, encrypted, clientId, current?.controller.signal, diagnostics);
             if (saved.state !== 'committed') throw new Error('提交结果待确认');
             savedHash = saved.targetHash!;
           } catch (error) {
@@ -947,7 +955,7 @@ export default function App() {
             const confirmationController = new AbortController();
             const timeout = setTimeout(() => confirmationController.abort(), 5000);
             try {
-              const saved = await getTransfer(group, session, confirmationController.signal);
+              const saved = await getTransfer(group, session, confirmationController.signal, diagnostics);
               if (saved.state !== 'committed') throw error;
               savedHash = saved.targetHash!;
             } finally { clearTimeout(timeout); }
@@ -960,8 +968,8 @@ export default function App() {
         if (session && apiErrorStatus(error) === 409 && current) current.committing = false;
         if (apiErrorStatus(error) !== 409 || attempt === 2) { handleRemoteFatalError(error, group); throw error; }
         checkAbort(current?.controller.signal);
-        const remote = await fetchIndex(group, current?.controller.signal);
-        candidate = mergeIndexes(await decryptIndex(group.vaultCryptoKey, remote.blob), candidate);
+        const remote = await measureTransferPhase(diagnostics, 'commit', () => fetchIndex(group, current?.controller.signal));
+        candidate = await measureTransferPhase(diagnostics, 'prepare', async () => mergeIndexes(await decryptIndex(group.vaultCryptoKey, remote.blob), candidate));
         candidateHash = remote.hash;
       }
     }
@@ -1079,30 +1087,34 @@ export default function App() {
     beginTransferTask();
     const current = task!;
     const signal = current.controller.signal;
+    const diagnostics = current.diagnostics;
     const chunkSize = normalizedChunkSize();
     const chunkCount = Math.max(1, Math.ceil(input.size / chunkSize));
     const single = chunkCount === 1;
     const cacheKey = encryptedCacheKey(group.id, contentHash, input.size, chunkSize);
-    const cached = single ? null : await readEncryptedClipCache(cacheKey);
-    checkAbort(signal);
-    const chunkSetId = cached?.chunkCount === chunkCount ? cached.chunkSetId : randomCacheToken();
-    if (!single) await createEncryptedClipCache({ key: cacheKey, groupId: group.id, contentHash, size: input.size, chunkSize, chunkSetId, chunkCount });
+    const chunkSetId = await measureTransferPhase(diagnostics, 'prepare', async () => {
+      const cached = single ? null : await readEncryptedClipCache(cacheKey);
+      checkAbort(signal);
+      const id = cached?.chunkCount === chunkCount ? cached.chunkSetId : randomCacheToken();
+      if (!single) await createEncryptedClipCache({ key: cacheKey, groupId: group.id, contentHash, size: input.size, chunkSize, chunkSetId: id, chunkCount });
+      return id;
+    });
     const sizes = Array.from({ length: chunkCount }, (_, index) => Math.min(chunkSize, input.size - index * chunkSize) + 32);
     const sessionId = randomCacheToken();
     current.session = sessionId;
     const policy = transferPolicy();
     let retries = 0;
-    const context = { network: policy.network, onRetry: (waiting: boolean) => {
+    const context = { network: policy.network, diagnostics, onRetry: (waiting: boolean) => {
       retries += waiting ? 1 : -1;
       if (task === current && !signal.aborted) setOperationLabel(retries ? '等待重试' : '上传中');
     } };
-    const session = await retryChunk(() => createTransfer(group, sessionId, sizes, signal), signal, context);
-    const total = sizes.reduce((a,b) => a+b, 0);
-    const progress = new Map<number, number>();
-    const report = () => updateTransfer([...progress.values()].reduce((a,b) => a+b,0), total, current.id);
-    startTransfer(total); setOperationLabel('上传中');
+    const session = await retryChunk(() => createTransfer(group, sessionId, sizes, signal, diagnostics), signal, context);
+    checkAbort(signal);
+    const total = sizes.reduce((sum, size) => sum + size, 0);
+    const meter = createChunkMeter(sizes, startTransfer(current), signal);
+    setOperationLabel('上传中');
     const capacity = Math.max(1, Math.min(policy.network + policy.prepare, Math.floor(policy.budget / ((chunkSize + 32) * 3))));
-    const chunks = await runOrderedChunkPipeline(chunkCount, policy.prepare, async (index) => {
+    const chunks = await runOrderedChunkPipeline(chunkCount, policy.prepare, (index) => measureTransferPhase(diagnostics, 'prepare', async () => {
       checkAbort(signal);
       if (!single) return prepareEncryptedChunk(group, input, cacheKey, chunkSetId, chunkSize, index, current);
       const plain = await readPlainInput(input);
@@ -1110,14 +1122,17 @@ export default function App() {
       const encrypted = await encryptBytes(group.vaultCryptoKey, plain);
       checkAbort(signal);
       return { index, chunkSetId, plainSize: plain.byteLength, encryptedSize: encrypted.byteLength, encrypted };
-    }, async (chunk) => {
-      const uploaded = await retryChunk(() => uploadTransferChunk(group, sessionId, chunk.index, chunk.encrypted,
-        (value) => { if (signal.aborted) return; progress.set(chunk.index,value.loaded); report(); }, signal), signal, context,
-        () => { progress.delete(chunk.index); report(); });
+    }), async (chunk) => {
+      const measured = meter.chunk(chunk.index);
+      const uploaded = await retryChunk(
+        () => measured.request((progress) => uploadTransferChunk(group, sessionId, chunk.index, chunk.encrypted, progress, signal, diagnostics)),
+        signal, context, measured.reset
+      );
+      checkAbort(signal);
       if (uploaded.clipId !== session.chunks[chunk.index].blobId) throw new Error('上传分片编号不匹配');
-      progress.set(chunk.index,chunk.encryptedSize); report();
+      measured.complete();
       return { blobId: uploaded.clipId, size: chunk.plainSize, encryptedSize: chunk.encryptedSize };
-    }, { ordered: false, consumeConcurrency: policy.network, capacity, signal, networkConcurrency: () => context.network });
+    }, { ordered: false, consumeConcurrency: policy.network, capacity, signal, onFailure: meter.stop, networkConcurrency: () => context.network });
     checkAbort(signal);
     const first = chunks[0];
     if (input.source.bytes) rememberPlainBytes(group.id, first.blobId, input.source.bytes);
@@ -1170,14 +1185,15 @@ export default function App() {
 
   async function saveOrPromoteClip(input: PlainClipInput): Promise<SaveOutcome> {
     beginTransferTask();
-    setTransfer(null);
-    transferSamples = [];
+    const current = task!;
+    current.stopTransfer?.();
     const group = requireGroup();
     if (input.size > maxClientPlainBytes) {
       throw new Error(`单条内容不能超过 ${formatSize(maxClientPlainBytes)}，请拆成更小的内容后再保存。`);
     }
+    const diagnostics = startDiagnostics(current, 'upload', input.name);
     if (!input.contentHash && input.size >= 1024 * 1024) setOperationLabel('准备文件并校验摘要');
-    const contentHash = input.contentHash || (await sha256Input(input, taskSignal(), task?.id));
+    const contentHash = input.contentHash || await measureTransferPhase(diagnostics, 'prepare', () => sha256Input(input, current.controller.signal, current.id));
     if (input.size >= 1024 * 1024) setOperationLabel('准备上传文件');
     checkAbort(taskSignal());
     const duplicate = await findDuplicateClip(input, contentHash);
@@ -1560,17 +1576,31 @@ export default function App() {
     setSaveFallbacks((items) => { const next = { ...items }; delete next[id]; return next; });
   }
 
+  function downloadOptions(current: Task, clip: ClipEntry, mode: DownloadMode): DownloadOptions {
+    let retries = 0;
+    setOperationLabel('下载中');
+    return {
+      signal: current.controller.signal,
+      taskId: current.id,
+      progress: startTransfer(current),
+      diagnostics: startDiagnostics(current, mode, clip.name),
+      onRetry: (waiting) => {
+        retries += waiting ? 1 : -1;
+        if (task === current && !current.controller.signal.aborted) setOperationLabel(retries ? '等待重试' : '下载中');
+      }
+    };
+  }
+
   async function prepareClipDownload(clip: ClipEntry) {
     const existing = preparedDownloads()[clip.id];
     if (existing) return existing;
     const current = task!;
-    const blob = await saveDecryptedClip(requireGroup(), clip, undefined, { signal: current.controller.signal, taskId: current.id,
-      progress: (progress) => updateTransfer(progress.loaded, progress.total, current.id),
-      onRetry: (waiting) => { if (task === current && !current.controller.signal.aborted) setOperationLabel(waiting ? '等待重试' : '下载中'); } });
+    const options = downloadOptions(current, clip, 'browser');
+    const blob = await saveDecryptedClip(requireGroup(), clip, undefined, options);
     checkAbort(current.controller.signal);
-    const resource = prepareDownload(clip, blob!, () => {
+    const resource = await measureTransferPhase(options.diagnostics, 'verify', () => prepareDownload(clip, blob!, () => {
       setPreparedDownloads((items) => { const next = { ...items }; delete next[clip.id]; return next; });
-    });
+    }));
     const entry = { resource, shareable: canShareFile(resource.file), started: false };
     setPreparedDownloads((items) => ({ ...items, [clip.id]: entry }));
     return entry;
@@ -1602,11 +1632,8 @@ export default function App() {
         return showSaveFallback(clip, savePickerFailure(error), isAbortError(error));
       }
       checkAbort(current.controller.signal);
-      setOperationLabel('下载中');
       try {
-        await saveDecryptedClip(requireGroup(), clip, handle, { signal: current.controller.signal, taskId: current.id,
-          progress: (progress) => updateTransfer(progress.loaded, progress.total, current.id),
-          onRetry: (waiting) => { if (task === current && !current.controller.signal.aborted) setOperationLabel(waiting ? '等待重试' : '下载中'); } });
+        await saveDecryptedClip(requireGroup(), clip, handle, downloadOptions(current, clip, 'local'));
       } catch (error) {
         checkAbort(current.controller.signal);
         if (error instanceof LocalSaveError) return showSaveFallback(clip, error.message);
@@ -1721,7 +1748,7 @@ export default function App() {
     });
   }
 
-  async function plainBytes(clip: ClipEntry, showTransfer = false): Promise<Uint8Array> {
+  async function plainBytes(clip: ClipEntry): Promise<Uint8Array> {
     const group = requireGroup();
     const current = task;
     const signal = current?.controller.signal;
@@ -1732,8 +1759,7 @@ export default function App() {
       checkAbort(signal); return cached;
     }
     const parts: Uint8Array[] = [];
-    await downloadDecryptedClip(group, clip, async (bytes) => { parts.push(bytes); }, { signal, taskId: current?.id,
-      progress: showTransfer ? (progress) => updateTransfer(progress.loaded, progress.total, current?.id) : undefined });
+    await downloadDecryptedClip(group, clip, async (bytes) => { parts.push(bytes); }, { signal, taskId: current?.id });
     checkAbort(signal);
     const plain = concatBytes(parts, clip.size);
     if (activeGroup()?.id === group.id) rememberPlainBytes(group.id, clip.id, plain);
@@ -1904,7 +1930,7 @@ export default function App() {
 
   async function run(action: () => Promise<string | false | void>, ok: string, label = '处理中') {
     if (busy()) return;
-    const current = { id: randomCacheToken(), controller: new AbortController(), group: activeGroup(), session: undefined as string | undefined, committing: false };
+    const current: Task = { id: randomCacheToken(), controller: new AbortController(), group: activeGroup() };
     task = current;
     taskFinished = new Promise<void>((resolve) => { finishTask = resolve; });
     setBusy(true); setCancelling(false); setCancellable(false); setOperationLabel(label);
@@ -1912,6 +1938,8 @@ export default function App() {
       const result = await action();
       if (task === current && result !== false) showToast(result || ok, 'success');
     } catch (error) {
+      current.stopTransfer?.();
+      current.diagnostics?.finish();
       if (current.session && current.group) {
         setOperationLabel(current.controller.signal.aborted ? '正在中止' : '清理中');
         const cleanupController = new AbortController();
@@ -1943,8 +1971,10 @@ export default function App() {
       }
       if (task === current) showToast(isAbortError(error) || current.controller.signal.aborted ? '已中止' : displayOperationError(error), isAbortError(error) ? 'info' : 'error');
     } finally {
+      current.stopTransfer?.();
+      current.diagnostics?.finish();
       finishTask?.(); finishTask = undefined;
-      if (task === current) { task = null; setBusy(false); setCancellable(false); setCancelling(false); setOperationLabel(''); setTransfer(null); }
+      if (task === current) { task = null; setBusy(false); setCancellable(false); setCancelling(false); setOperationLabel(''); }
     }
   }
 
@@ -2057,15 +2087,14 @@ export default function App() {
             <Show when={cancellable()}><button class="icon-button" title="中止" disabled={cancelling()} onClick={cancelTask}><X aria-hidden="true" size={17} />{cancelling() ? '正在中止' : '中止'}</button></Show>
             <Show when={transfer()}>{(progress) => (
               <div class="transfer-status">
-                <Show when={progress().total !== undefined}>
-                  <progress max={progress().total} value={Math.min(progress().loaded, progress().total!)} aria-label="传输进度" />
-                </Show>
-                <span>{formatSize(progress().loaded)}{progress().total === undefined ? '' : ` / ${formatSize(progress().total ?? 0)} (${Math.floor(progress().loaded * 100 / (progress().total || 1))}%)`}</span>
-                <span>{formatSize(progress().speed)}/秒</span>
+                <progress max={Math.max(1, progress().total)} value={progress().networkComplete ? Math.max(1, progress().total) : progress().loaded} aria-label="传输进度" />
+                <span>{formatSize(progress().loaded)} / {formatSize(progress().total)} ({progress().networkComplete ? 100 : Math.floor(progress().loaded * 100 / (progress().total || 1))}%)</span>
+                <Show when={progress().speed !== undefined}><span title="浏览器与网关之间的密文速率">{formatSize(progress().speed ?? 0)}/秒</span></Show>
               </div>
             )}</Show>
           </div>
         </Show>
+        <Show when={transferReport()}>{(entry) => <TransferDetails name={entry().name} report={entry().report} />}</Show>
         <Show when={persistentNotice()}>
           <div class={`status-strip ${persistentNotice()!.kind}`} role="status">{persistentNotice()!.message}</div>
         </Show>
@@ -2683,6 +2712,54 @@ function liveStateLabel(state: LiveState) {
   return '离线';
 }
 
+const transferPhaseLabels: [TransferPhase, string][] = [
+  ['prepare', '本地读取、加密与签名'],
+  ['verify', '本地解密、校验与组装'],
+  ['write', '本地文件写入'],
+  ['send', '浏览器发送密文'],
+  ['response', '浏览器等待响应'],
+  ['receive', '浏览器接收密文'],
+  ['session', '建立上传会话'],
+  ['commit', '等待提交确认'],
+  ['rateLimit', 'HTTP 429 限流等待'],
+  ['retry', '其他重试等待']
+];
+
+function formatDuration(ms: number) {
+  return ms < 1000 ? `${Math.round(ms)} 毫秒` : `${(ms / 1000).toFixed(2)} 秒`;
+}
+
+function TransferDetails(props: { name: string; report: TransferReport }) {
+  const stages = createMemo(() => props.report.slowest && transferRequestStages(props.report.slowest, props.report.mode));
+  return (
+    <details class="transfer-diagnostics">
+      <summary>传输诊断 <span>· {transferDiagnosis(props.report)}</span></summary>
+      <div class="transfer-diagnostics-content">
+        <p><strong>{props.name}</strong> · {props.report.mode === 'upload' ? '上传' : props.report.mode === 'local' ? '保存到本地' : '下载准备'} · {formatDuration(props.report.elapsed)}</p>
+        <dl>
+          <For each={transferPhaseLabels}>{([phase, label]) => (
+            <Show when={props.report.durations[phase] !== undefined || props.report.active.includes(phase)}>
+              <div><dt>{label}</dt><dd>{formatDuration(props.report.durations[phase] ?? 0)}</dd></div>
+            </Show>
+          )}</For>
+        </dl>
+        <Show when={props.report.slowest} fallback={<p>尚无请求计时</p>}>{(sample) => (
+          <>
+            <p><strong>最慢{transferRequestLabels[sample().kind]}</strong> · {formatDuration(sample().duration)}</p>
+            <dl>
+              <For each={stages()}>{(stage) => (
+                <div><dt>{stage.label}</dt><dd>{stage.duration === undefined ? '无数据' : formatDuration(stage.duration)}</dd></div>
+              )}</For>
+            </dl>
+            <p>网关收发耗时包括链路等待。未定位的等待可能来自浏览器、代理或网络。</p>
+          </>
+        )}</Show>
+        <p>各阶段可并行，耗时可能重叠。<Show when={props.report.mode === 'browser'}>浏览器交给系统后的写入无法计时。</Show></p>
+      </div>
+    </details>
+  );
+}
+
 function formatSize(size: number) {
   if (size < 1024) return `${size} B`;
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
@@ -2691,7 +2768,9 @@ function formatSize(size: number) {
 
 function LinkedText(props: { text: string; complete?: boolean }) {
   return <For each={textLinks(props.text, props.complete !== false)}>{(part) =>
-    <Show when={part.href} fallback={part.text}><a href={part.href} target="_blank" rel="noopener noreferrer">{part.text}</a></Show>
+    <Show when={part.href} fallback={part.text}>
+      <a class="text-link" href={part.href} target="_blank" rel="noopener noreferrer">{part.text}</a>
+    </Show>
   }</For>;
 }
 

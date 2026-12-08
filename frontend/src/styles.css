@@ -11,6 +11,8 @@
   --color-accent-hover: #185d64;
   --color-focus: #1f6f78;
   --color-focus-soft: rgba(31, 111, 120, 0.14);
+  --color-text-link: #145a53;
+  --color-text-link-background: #e1f5ee;
   --radius-control: 8px;
   --radius-toolbar: 10px;
   --height-control: 40px;
@@ -359,6 +361,28 @@ button:hover,
 .transfer-status progress { flex: 1 1 180px; width: 100%; height: 7px; accent-color: #178558; }
 .transfer-status span { white-space: nowrap; }
 
+.transfer-diagnostics {
+  flex: 1 1 100%;
+  min-width: 0;
+  padding: var(--space-5) var(--space-6);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  font-size: var(--font-size-caption);
+  overflow-wrap: anywhere;
+}
+.transfer-diagnostics summary { cursor: pointer; font-weight: 600; }
+.transfer-diagnostics summary:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 3px; }
+.transfer-diagnostics summary span,
+.transfer-diagnostics-content { color: var(--color-muted); font-weight: 400; }
+.transfer-diagnostics-content { display: grid; gap: var(--space-3); padding-top: var(--space-5); }
+.transfer-diagnostics-content p,
+.transfer-diagnostics-content dl,
+.transfer-diagnostics-content dd { margin: 0; }
+.transfer-diagnostics-content dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr)); gap: var(--space-2) var(--space-8); }
+.transfer-diagnostics-content dl > div { display: flex; justify-content: space-between; gap: var(--space-4); }
+.transfer-diagnostics-content dd { flex-shrink: 0; font-variant-numeric: tabular-nums; }
+
 .spin {
   animation: spin 0.9s linear infinite;
 }
@@ -604,6 +628,29 @@ button:hover,
 .clip-main .text-preview {
   margin-top: 0;
   font-size: var(--font-size-preview);
+}
+
+.clip-main .text-preview:focus-within {
+  display: block;
+  overflow: visible;
+  -webkit-line-clamp: unset;
+}
+
+.text-link {
+  color: var(--color-text-link);
+  background: var(--color-text-link-background);
+  text-decoration: underline var(--color-focus) 1px;
+  text-underline-offset: 0.15em;
+}
+
+.text-link:hover {
+  text-decoration-color: currentColor;
+  text-decoration-thickness: 2px;
+}
+
+.text-link:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
 }
 
 .text-expanded {
@@ -963,6 +1010,8 @@ button:hover,
     --color-accent-hover: #1b625d;
     --color-focus: #4ec4b3;
     --color-focus-soft: rgba(78, 196, 179, 0.16);
+    --color-text-link: #b2f1de;
+    --color-text-link-background: #173832;
     color: #e6efe9;
     background: #101614;
     color-scheme: dark;

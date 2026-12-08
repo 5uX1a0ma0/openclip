@@ -5,6 +5,7 @@ export type PipelineOptions = {
   capacity?: number;
   ordered?: boolean;
   signal?: AbortSignal;
+  onFailure?: () => void;
   networkConcurrency?: () => number;
   preparationConcurrency?: () => number;
 };
@@ -31,7 +32,14 @@ export async function runOrderedChunkPipeline<T, R>(
   let failed = false;
   let failure: unknown;
   return new Promise((resolve, reject) => {
-    const fail = (error: unknown) => { if (!failed) { failed = true; failure = error; } pump(); };
+    const fail = (error: unknown) => {
+      if (!failed) {
+        failed = true;
+        failure = error;
+        options.onFailure?.();
+      }
+      pump();
+    };
     const abort = () => fail(abortError());
     const finish = () => options.signal?.removeEventListener('abort', abort);
     const pump = () => {

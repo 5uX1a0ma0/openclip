@@ -4,7 +4,7 @@ import { render } from 'solid-js/web';
 import App from './App';
 import { ApiError, downloadBlob, fetchIndex, joinRemoteGroup, openIndexEvents, saveIndex, uploadTransferChunk, createTransfer, commitTransfer, cancelTransfer, getTransfer } from './api';
 import { bytesToBase64Url, decryptIndex, encryptBytes, encryptIndex } from './crypto';
-import { loadSavedGroups, saveActiveGroupId, saveSavedGroups } from './groups';
+import { activeGroupId, loadSavedGroups, saveActiveGroupId, saveSavedGroups } from './groups';
 import { sha256BlobFast } from './sha256_worker_client';
 import { downloadModeStorageKey } from './file_delivery';
 import type { ClipEntry, SavedGroup } from './types';
@@ -182,8 +182,8 @@ describe('text links', () => {
     expect(localStorage.getItem('openlist-clipboard.clean-before-upload.v1')).toBeNull();
   });
 
-  it('renders every HTTP link inside the original text', async () => {
-    const values = ['  https://example.com/path?q=1  ', 'hello https://example.com', 'https://a.test https://b.test', 'ftp://example.com'];
+  it('renders HTTP and bare-domain links inside the original text', async () => {
+    const values = ['  https://example.com/path?q=1  ', '看example.net/路径，联系a@example.org', 'https://a.test www.b.test', 'ftp://example.com README.md'];
     const clips: ClipEntry[] = values.map((value, index) => ({
       id: `text-${index}`, blobId: `text-${index}`, kind: 'text', name: '文本', mime: 'text/plain',
       preview: value, size: new TextEncoder().encode(value).byteLength, encryptedSize: 32,
@@ -191,9 +191,10 @@ describe('text links', () => {
     }));
     vi.mocked(decryptIndex).mockResolvedValueOnce({ version: 1, clips, deleted: [], updatedAt: 1 });
     await mount();
-    const links = [...document.querySelectorAll<HTMLAnchorElement>('.clip-main a')];
+    const links = [...document.querySelectorAll<HTMLAnchorElement>('.clip-main a.text-link')];
     expect(links).toHaveLength(4);
     expect(links.map(link => link.getAttribute('href'))).toContain('https://example.com/path?q=1');
+    expect(links.find(link => link.getAttribute('href') === 'https://example.net/路径')?.textContent).toBe('example.net/路径');
     expect(document.querySelector('.open-link')).toBeNull();
     expect(links[0].target).toBe('_blank');
     expect(links[0].rel).toContain('noopener');
@@ -261,8 +262,8 @@ describe('dialog keyboard behavior', () => {
 
 describe('transfer tasks and clipboard buttons', () => {
   it('hides file copy and activates the truncated link after expanding complete text', async () => {
-    const text = 'https://a.test then https://b.test/complete';
-    const preview = 'https://a.test then https://b.test/comp';
+    const text = 'example.org then example.net/complete';
+    const preview = 'example.org then example.net/comp';
     const entries: ClipEntry[] = [
       { id:'text',blobId:'text',kind:'text',name:'text',mime:'text/plain',preview,size:text.length,encryptedSize:text.length,createdAt:1,updatedAt:1,expiresAt:null,pinned:true },
       { id:'file',blobId:'file',kind:'file',name:'file.zip',mime:'application/zip',preview:'file',size:1,encryptedSize:1,createdAt:1,updatedAt:1,expiresAt:null,pinned:true }
@@ -273,10 +274,10 @@ describe('transfer tasks and clipboard buttons', () => {
     const cards=document.querySelectorAll('.clip-card');
     const fileCard=[...cards].find(card=>card.textContent?.includes('file.zip'))!;
     expect(fileCard.querySelector('button[title="复制"]')).toBeNull();
-    expect(document.querySelectorAll('.clip-main a')).toHaveLength(1);
+    expect(document.querySelectorAll('.text-preview a.text-link')).toHaveLength(1);
     button('展开全文').click();
-    await vi.waitFor(()=>expect(document.querySelectorAll('.clip-main a')).toHaveLength(2));
-    expect([...document.querySelectorAll('a')].some(a=>a.getAttribute('href')==='https://b.test/complete')).toBe(true);
+    await vi.waitFor(() => expect(document.querySelectorAll('.text-expanded a.text-link')).toHaveLength(2));
+    expect(document.querySelector('.text-expanded a[href="https://example.net/complete"]')?.textContent).toBe('example.net/complete');
   });
   it('exposes cancellation during hashing and prevents upload after abort', async () => {
     let resolve!: (value: Uint8Array) => void;
@@ -359,6 +360,47 @@ describe('browser download and local saving', () => {
     expect(button('保存到本地').getAttribute('aria-pressed')).toBe('true');
     button('浏览器下载').click(); expect(localStorage.getItem(downloadModeStorageKey)).toBe('browser');
   });
+  it('shows live disk diagnostics at 100% and retains the timings after the writer closes', async () => {
+    localStorage.setItem(downloadModeStorageKey, 'local');
+    const now = performance.now.bind(performance);
+    let extraTime = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now() + extraTime);
+    let finishRequest!: () => void;
+    vi.mocked(downloadBlob).mockImplementationOnce((_group, _id, progress, _signal, diagnostics) => new Promise(resolve => {
+      progress?.({ loaded: 1 });
+      finishRequest = () => {
+        diagnostics?.request({ kind: 'chunk', duration: 320, server: { ingress: 0, gateway: 20, upstream: 210, upstreamRead: 40, egress: 30 } });
+        resolve(bytes);
+      };
+    }));
+    let closeWriter!: () => void;
+    const writer = {
+      write: vi.fn(async () => {}),
+      close: vi.fn(() => new Promise<void>(resolve => { closeWriter = resolve; })),
+      abort: vi.fn(async () => {})
+    };
+    picker(vi.fn().mockResolvedValue({ createWritable: async () => writer }));
+    await mount();
+    button('保存文件').click();
+    const status = () => document.querySelector('.transfer-status')?.textContent;
+    await vi.waitFor(() => expect(status()).toContain('/秒'), { timeout: 4000 });
+    expect(status()).toContain('33%');
+    finishRequest();
+    await vi.waitFor(() => expect(writer.close).toHaveBeenCalledOnce());
+    expect(status()).toContain('3 B / 3 B (100%)');
+    expect(status()).not.toContain('/秒');
+    const details = document.querySelector<HTMLDetailsElement>('.transfer-diagnostics')!;
+    expect(details.querySelector('summary')?.textContent).toContain('正在本地写盘');
+    extraTime = 3000;
+    closeWriter();
+    await done();
+    expect(status()).toBeUndefined();
+    expect(details.querySelector('summary')?.textContent).toContain('主要耗在本地处理');
+    expect(details.textContent).toContain('最慢分片请求');
+    expect(details.textContent).toContain('OpenList / 上游 I/O250 毫秒');
+    button('增加密钥').click();
+    expect(document.querySelector('.transfer-diagnostics')).toBeNull();
+  });
   it.each(['missing', 'sync', 'rejected', 'cancelled', 'permission'])('offers an explicit browser fallback for a %s picker', async failure => {
     localStorage.setItem(downloadModeStorageKey, 'local');
     if (failure !== 'missing') picker(failure === 'sync' ? vi.fn(() => { throw new Error('host failed'); }) : vi.fn().mockRejectedValue(new DOMException('failed', failure === 'cancelled' ? 'AbortError' : failure === 'permission' ? 'NotAllowedError' : 'UnknownError')));
@@ -399,11 +441,33 @@ describe('browser download and local saving', () => {
     expect(document.querySelector('.toast-stack')?.textContent).toContain('已中止');
     expect(button('改用浏览器下载')).toBeNull();
   });
-  it('aborts a browser transfer without creating a retry link', async () => {
-    vi.mocked(downloadBlob).mockImplementation((_group, _id, _progress, signal) => new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(new DOMException('', 'AbortError')), { once: true })));
+  it.each(['cancel', 'pagehide', 'switch clipboard'])('clears browser download progress on %s and ignores late events', async (action) => {
+    const otherGroup = { ...fixture.group, id: 'group-b', name: '另一个剪贴板' };
+    saveSavedGroups([fixture.group, otherGroup]);
+    let report!: NonNullable<Parameters<typeof downloadBlob>[2]>;
+    vi.mocked(downloadBlob).mockImplementation((_group, _id, progress, signal) => new Promise((_resolve, reject) => {
+      report = progress!;
+      report({ loaded: 1 });
+      signal?.addEventListener('abort', () => reject(new DOMException('', 'AbortError')), { once: true });
+    }));
     await mount(); button('下载').click();
     await vi.waitFor(() => expect(downloadBlob).toHaveBeenCalledOnce());
-    button('中止').click(); await done();
+    expect(document.querySelector('.transfer-status')?.textContent).toContain('33%');
+    if (action === 'cancel') button('中止').click();
+    if (action === 'pagehide') window.dispatchEvent(new Event('pagehide'));
+    if (action === 'switch clipboard') {
+      const select = document.querySelector<HTMLSelectElement>('.group-select')!;
+      select.value = otherGroup.id;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    report({ loaded: 3 });
+    expect(document.querySelector('.transfer-status')).toBeNull();
+    if (action === 'switch clipboard') await vi.waitFor(() => expect(activeGroupId()).toBe(otherGroup.id));
+    await done();
+    report({ loaded: 3 });
+    expect(document.querySelector('.transfer-status')).toBeNull();
+    if (action === 'switch clipboard') expect(document.querySelector<HTMLSelectElement>('.group-select')?.value).toBe(otherGroup.id);
+    if (action === 'switch clipboard') expect(document.querySelector('.transfer-diagnostics')).toBeNull();
     expect(click).not.toHaveBeenCalled(); expect(URL.createObjectURL).not.toHaveBeenCalled();
     expect(document.querySelector('a[download]')).toBeNull();
   });
@@ -439,6 +503,23 @@ describe('upload commit confirmation', () => {
     input.value='commit sample';input.dispatchEvent(new Event('input',{bubbles:true}));button('发送').click();
     await vi.waitFor(()=>expect(document.querySelector('.busy-indicator')).toBeNull());
   };
+  it('retains completed ciphertext progress during the upload commit', async () => {
+    let finishCommit!: () => void;
+    vi.mocked(commitTransfer).mockImplementationOnce(() => new Promise(resolve => {
+      finishCommit = () => resolve({ state: 'committed', targetHash: 'confirmed' } as Awaited<ReturnType<typeof commitTransfer>>);
+    }));
+    await mount();
+    const input = document.querySelector<HTMLTextAreaElement>('#composer-text')!;
+    input.value = 'pending commit';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    button('发送').click();
+    await vi.waitFor(() => expect(commitTransfer).toHaveBeenCalledOnce());
+    const status = () => document.querySelector('.transfer-status')?.textContent;
+    expect(status()).toContain('46 B / 46 B (100%)');
+    expect(status()).not.toContain('/秒');
+    finishCommit();
+    await vi.waitFor(() => expect(status()).toBeUndefined());
+  });
   it('merges an index conflict up to three attempts', async () => {
     vi.mocked(commitTransfer).mockRejectedValueOnce(new ApiError(409,'index conflict')).mockRejectedValueOnce(new ApiError(409,'index conflict'));
     await send();expect(commitTransfer).toHaveBeenCalledTimes(3);expect(fetchIndex).toHaveBeenCalledTimes(3);expect(cancelTransfer).not.toHaveBeenCalled();

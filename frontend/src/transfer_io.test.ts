@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, downloadBlob } from './api';
 import { bytesToBase64Url, encryptBytes, encryptChunkBytes, generateVaultKey, importVaultKey } from './crypto';
 import { downloadDecryptedClip, LocalSaveError, retryChunk, saveDecryptedClip, type WritableFile } from './transfer_io';
+import { observeTransferDiagnostics, transferDiagnosis, type TransferDiagnostics, type TransferReport } from './transfer_diagnostics';
 import type { ActiveGroup, ClipEntry } from './types';
 
 vi.mock('./api', async load => ({ ...await load<typeof import('./api')>(), downloadBlob: vi.fn() }));
@@ -44,6 +45,98 @@ describe('authenticated streamed downloads', () => {
     vi.mocked(downloadBlob).mockImplementation(async (_group,id)=>envelopes[Number(id.slice(1))].slice());
     const blob=await saveDecryptedClip(group,clip,undefined,{});
     expect(new Uint8Array(await blob!.arrayBuffer())).toEqual(new Uint8Array([1,2,3,4,5,6,7,8]));
+  });
+  it('measures a legacy single blob streamed without Content-Length using its ciphertext size', async () => {
+    const payload = plain[0];
+    const encrypted = await encryptBytes(group.vaultCryptoKey, payload);
+    const legacy = { ...clip, encryption: undefined, chunks: undefined, size: payload.length, encryptedSize: encrypted.length, contentHash: undefined };
+    const { privateKey } = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+    const { downloadBlob: readBlob } = await vi.importActual<typeof import('./api')>('./api');
+    vi.mocked(downloadBlob).mockImplementation(readBlob);
+    vi.stubGlobal('window', { location: new URL('http://localhost') });
+    const response = new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(encrypted.subarray(0, 9));
+        controller.enqueue(encrypted.subarray(9));
+        controller.close();
+      }
+    }));
+    expect(response.headers.has('Content-Length')).toBe(false);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+    const progress = vi.fn();
+    const diagnostics = { start: () => () => {}, request: vi.fn<TransferDiagnostics['request']>() };
+    const blob = await saveDecryptedClip({ ...group, signingKey: privateKey }, legacy, undefined, { progress, diagnostics });
+    expect(progress.mock.calls.map(([value]) => value)).toEqual([
+      { loaded: 0, total: encrypted.length, transferred: 0, networkComplete: false },
+      { loaded: 9, total: encrypted.length, transferred: 9, networkComplete: false },
+      { loaded: encrypted.length, total: encrypted.length, transferred: encrypted.length, networkComplete: false },
+      { loaded: encrypted.length, total: encrypted.length, transferred: encrypted.length, networkComplete: true }
+    ]);
+    expect(diagnostics.request).toHaveBeenCalledWith({ kind: 'chunk', duration: expect.any(Number), server: {} });
+    expect(new Uint8Array(await blob!.arrayBuffer())).toEqual(payload);
+  });
+  it.each([true, false])('decodes timed responses across footer boundaries (Content-Length present: %s)', async knownLength => {
+    const encrypted = await encryptBytes(group.vaultCryptoKey, plain[0]);
+    const legacy = { ...clip, encryption: undefined, chunks: undefined, size: plain[0].length, encryptedSize: encrypted.length, contentHash: undefined };
+    const body = new Uint8Array(encrypted.length + 12);
+    body.set(encrypted);
+    body.set(new TextEncoder().encode('OCT1'), encrypted.length);
+    const footer = new DataView(body.buffer, encrypted.length);
+    footer.setUint32(4, 850_000);
+    footer.setUint32(8, 20_000);
+    const headers = new Headers({
+      'Content-Type': 'application/vnd.openclip.timed-blob',
+      'Server-Timing': 'another;dur=5, oc-receive;dur=0, oc-gateway;dur=15.500, oc-openlist;dur=27.000'
+    });
+    if (knownLength) headers.set('Content-Length', String(body.length));
+    const response = new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(body.subarray(0, encrypted.length + 2));
+        controller.enqueue(body.subarray(encrypted.length + 2, encrypted.length + 7));
+        controller.enqueue(body.subarray(encrypted.length + 7));
+        controller.close();
+      }
+    }), { headers });
+    const { privateKey } = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+    const { downloadBlob: readBlob } = await vi.importActual<typeof import('./api')>('./api');
+    vi.mocked(downloadBlob).mockImplementation(readBlob);
+    vi.stubGlobal('window', { location: new URL('http://localhost') });
+    const fetch = vi.fn().mockResolvedValue(response);
+    vi.stubGlobal('fetch', fetch);
+    const progress = vi.fn();
+    const diagnostics = { start: vi.fn(() => () => {}), request: vi.fn<TransferDiagnostics['request']>() };
+    const blob = await saveDecryptedClip({ ...group, signingKey: privateKey }, legacy, undefined, { progress, diagnostics });
+    expect(fetch.mock.lastCall?.[0]).toBe(`/api/v1/groups/g/blobs/${clip.blobId}?timing=1`);
+    expect(diagnostics.request).toHaveBeenCalledWith({ kind: 'chunk', duration: expect.any(Number), server: { ingress: 0, gateway: 15.5, upstream: 27, upstreamRead: 850, egress: 20 } });
+    expect(diagnostics.start).toHaveBeenCalledWith('receive');
+    expect(progress.mock.calls.map(([value]) => value.loaded)).toEqual(knownLength
+      ? [0, encrypted.length, encrypted.length]
+      : [0, encrypted.length - 10, encrypted.length - 5, encrypted.length, encrypted.length]);
+    expect(progress).toHaveBeenLastCalledWith({ loaded: encrypted.length, total: encrypted.length, transferred: encrypted.length, networkComplete: true });
+    expect(new Uint8Array(await blob!.arrayBuffer())).toEqual(plain[0]);
+  });
+  it('stops reporting after a terminal fragment failure while other requests drain', async () => {
+    const requests = new Map<string, {
+      report: Parameters<typeof downloadBlob>[2];
+      resolve: (value: Uint8Array) => void;
+      reject: (error: Error) => void;
+    }>();
+    vi.mocked(downloadBlob).mockImplementation((_group, id, report) => new Promise((resolve, reject) => {
+      requests.set(id, { report, resolve, reject });
+    }));
+    const progress = vi.fn();
+    const pending = expect(downloadDecryptedClip(group, clip, vi.fn(), { progress })).rejects.toThrow('denied');
+    await vi.waitFor(() => expect(requests.size).toBe(3));
+    requests.get('b0')!.reject(new ApiError(403, 'denied'));
+    await vi.waitFor(() => expect(progress).toHaveBeenLastCalledWith(null));
+    const calls = progress.mock.calls.length;
+    for (const index of [1, 2]) {
+      const request = requests.get('b' + index)!;
+      request.report?.({ loaded: 10 });
+      request.resolve(envelopes[index]);
+    }
+    await pending;
+    expect(progress).toHaveBeenCalledTimes(calls);
   });
   it('can cancel during disk writing', async () => {
     vi.mocked(downloadBlob).mockImplementation(async (_group,id)=>envelopes[Number(id.slice(1))].slice());
@@ -90,9 +183,15 @@ describe('fragment retry', () => {
   it('obeys Retry-After and lowers concurrency on 429', async () => {
     vi.useFakeTimers();const limited=new ApiError(429,'limited');limited.retryAfter=2000;
     const action=vi.fn().mockRejectedValueOnce(limited).mockResolvedValue('ok');
-    const context={network:3,onRetry:vi.fn()};const pending=retryChunk(action,undefined,context);
+    const publish = vi.fn<(report: TransferReport) => void>();
+    const diagnostics = observeTransferDiagnostics('upload', publish, new AbortController().signal);
+    const context={network:3,onRetry:vi.fn(),diagnostics};const pending=retryChunk(action,undefined,context);
     await vi.advanceTimersByTimeAsync(1999);expect(action).toHaveBeenCalledOnce();expect(context.network).toBe(1);
+    expect(transferDiagnosis(publish.mock.lastCall![0])).toBe('HTTP 429 限流，等待重试');
     await vi.advanceTimersByTimeAsync(1);await expect(pending).resolves.toBe('ok');
+    diagnostics.finish();
+    expect(publish.mock.lastCall![0]).toMatchObject({ durations: { rateLimit: 2000 }, rateLimitOnly: 2000 });
+    expect(transferDiagnosis(publish.mock.lastCall![0])).toBe('主要耗在 HTTP 429 限流等待');
   });
   it('only retries failed requests and stops after three attempts', async () => {
     vi.useFakeTimers();const action=vi.fn().mockRejectedValue(new ApiError(503,'unavailable'));
